@@ -82,9 +82,10 @@ impl cosmic::Application for App {
 
     fn init(mut core: Core, archive: Self::Flags) -> (Self, Task<Self::Message>) {
         core.window.title_bar = cosmic::app::TitleBar::Normal;
-        let app = App { core, archive };
+        let mut app = App { core, archive };
         let id = app.core.main_window_id().unwrap();
-        let task = app.set_window_title(app.title(), id);
+        let title = app.title();
+        let task = app.set_window_title(title, id);
         (app, task)
     }
 
