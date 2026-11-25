@@ -79,8 +79,6 @@ pub enum Message {
     RowOpen(u64, Entity),
     /// A right click on a row, before its context menu opens.
     RowPress(u64, Entity),
-    GoBack,
-    GoForward,
     GoUp,
     InfoClose,
     Sort(Column),
@@ -765,16 +763,6 @@ impl cosmic::Application for App {
             Message::RowPress(generation, entity) => {
                 if let Some(browser) = self.browser.as_mut() {
                     browser.press(generation, entity);
-                }
-            }
-            Message::GoBack => {
-                if let Some(browser) = self.browser.as_mut() {
-                    browser.back();
-                }
-            }
-            Message::GoForward => {
-                if let Some(browser) = self.browser.as_mut() {
-                    browser.forward();
                 }
             }
             Message::GoUp => {

@@ -680,14 +680,6 @@ impl Browser {
         matches!(self.state, State::Ready)
     }
 
-    pub fn can_back(&self) -> bool {
-        self.is_ready() && self.earlier().is_some()
-    }
-
-    pub fn can_forward(&self) -> bool {
-        self.is_ready() && self.later().is_some()
-    }
-
     /// What the information dialog shows; `None` before the archive is listed.
     pub fn info(&self) -> Option<Info> {
         let listing = self.listing.as_ref()?;
@@ -766,16 +758,17 @@ impl Browser {
                 .into()
             }
         };
-        let mut column = widget::column::with_capacity(3).push(self.address_row()).push(body);
+        let mut column = widget::column::with_capacity(3).push(self.address_row(state)).push(body);
         if self.is_ready() {
             column = column.push(self.status_bar());
         }
         column.into()
     }
 
-    /// The address row of the file manager: Back, Forward and Up, then a framed field with
-    /// the path inside the archive and the button that reads the archive again.
-    fn address_row(&self) -> Element<'_, Message> {
+    /// The address row: the archive's commands as icons where the file manager has Back and
+    /// Forward, then Up, then the file manager's framed field with the path inside the archive
+    /// and the button that reads the archive again.
+    fn address_row(&self, state: menu::State) -> Element<'_, Message> {
         let cosmic::cosmic_theme::Spacing {
             space_xxxs,
             space_xxs,
@@ -793,6 +786,11 @@ impl Browser {
                 widget::tooltip::Position::Bottom,
             )
             .into()
+        };
+        // The same action and condition as the menu entry: a greyed out entry is a greyed out
+        // button.
+        let command = |icon: &'static str, tip: String, action: Action, enabled: bool| {
+            nav(icon, tip, enabled.then_some(Message::Menu(action)))
         };
 
         let mut field = widget::row::with_capacity(16)
@@ -851,12 +849,21 @@ impl Browser {
             .align_y(Vertical::Center)
             .width(Length::Fill);
 
-        widget::row::with_capacity(5)
+        widget::row::with_capacity(9)
             .align_y(Alignment::Center)
             .width(Length::Fill)
             .padding([space_xxxs, space_xxxs])
-            .push(nav("go-previous-symbolic", fl!("go-back"), self.can_back().then_some(Message::GoBack)))
-            .push(nav("go-next-symbolic", fl!("go-forward"), self.can_forward().then_some(Message::GoForward)))
+            .push(command("add-files-to-archive-symbolic", fl!("menu-add"), Action::Add, state.editable))
+            .push(command("extract-archive-symbolic", fl!("menu-extract"), Action::Extract, state.ready))
+            .push(command(
+                "edit-delete-symbolic",
+                fl!("delete"),
+                Action::Delete,
+                state.editable && state.selected > 0,
+            ))
+            .push(command("check-outlined-symbolic", fl!("test"), Action::Test, state.ready))
+            .push(command("dialog-information-symbolic", fl!("menu-info"), Action::Info, state.ready))
+            .push(widget::space::horizontal().width(Length::Fixed(space_s.into())))
             .push(nav(
                 "go-up-symbolic",
                 fl!("go-up"),

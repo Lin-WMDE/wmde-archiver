@@ -17,10 +17,8 @@ test = Test
 delete = Delete
 reload = Reload
 
-## The address row and the status bar, as in Files
+## The address row and the status bar
 
-go-back = Back
-go-forward = Forward
 go-up = Up
 status-items =
     { $items } { $items ->
