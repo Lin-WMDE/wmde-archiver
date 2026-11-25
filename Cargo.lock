@@ -6366,6 +6366,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "url",
  "zbus 6.5.0",
 ]
 

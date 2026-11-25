@@ -78,3 +78,14 @@ testing = Testing "{$archive}"
 test-ok = No errors found.
 test-passed = Test finished
 test-failed = The archive has errors
+
+## Changing an archive
+
+continue = Continue
+add-files = Add files to the archive
+updating-title = Updating
+updating = Updating "{$archive}"
+update-failed = The archive was not changed
+delete-title = Delete from the archive?
+delete-one = "{$name}" will be deleted from the archive. This cannot be undone.
+delete-many = {$count} items will be deleted from the archive. This cannot be undone.

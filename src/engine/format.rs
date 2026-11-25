@@ -20,7 +20,16 @@ const RAR: &[u8] = b"Rar!\x1A\x07";
 
 /// Picks the backend for the file at `path`.
 pub fn backend_for(path: &Path) -> std::io::Result<Backend> {
-    let mut head = [0u8; 8];
+    Ok(backend_for_head(&head(path)?))
+}
+
+/// Whether the file at `path` is a RAR archive, which only RARLAB's program can change.
+pub fn is_rar(path: &Path) -> std::io::Result<bool> {
+    Ok(head(path)?.starts_with(RAR))
+}
+
+fn head(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut head = vec![0u8; 8];
     let mut file = std::fs::File::open(path)?;
     let mut filled = 0;
     while filled < head.len() {
@@ -29,7 +38,8 @@ pub fn backend_for(path: &Path) -> std::io::Result<Backend> {
             n => filled += n,
         }
     }
-    Ok(backend_for_head(&head[..filled]))
+    head.truncate(filled);
+    Ok(head)
 }
 
 fn backend_for_head(head: &[u8]) -> Backend {

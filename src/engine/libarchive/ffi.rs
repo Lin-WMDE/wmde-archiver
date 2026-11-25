@@ -31,11 +31,16 @@ pub const ARCHIVE_FAILED: c_int = -25;
 pub const ARCHIVE_FATAL: c_int = -30;
 
 pub const ARCHIVE_FORMAT_BASE_MASK: c_int = 0x00ff_0000;
+pub const ARCHIVE_FORMAT_TAR: c_int = 0x0003_0000;
 pub const ARCHIVE_FORMAT_ZIP: c_int = 0x0005_0000;
 pub const ARCHIVE_FORMAT_RAW: c_int = 0x0009_0000;
 
-/// `archive_filter_code` of a stream with no compression.
+/// `archive_filter_code` values.
 pub const ARCHIVE_FILTER_NONE: c_int = 0;
+pub const ARCHIVE_FILTER_GZIP: c_int = 1;
+pub const ARCHIVE_FILTER_BZIP2: c_int = 2;
+pub const ARCHIVE_FILTER_XZ: c_int = 6;
+pub const ARCHIVE_FILTER_ZSTD: c_int = 14;
 
 pub const AE_IFMT: mode_t = 0o170_000;
 pub const AE_IFREG: mode_t = 0o100_000;

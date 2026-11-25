@@ -8,6 +8,7 @@
 
 pub mod create;
 pub mod disk;
+pub mod edit;
 pub mod extract;
 pub mod format;
 pub mod libarchive;
@@ -62,6 +63,8 @@ pub struct Listing {
     pub code_page: Option<CodePage>,
     /// Backslashes in names are separators: a zip, where some Windows tools wrote them.
     pub backslashes: bool,
+    /// Whether files can be added to and deleted from it on this system.
+    pub editable: bool,
 }
 
 impl Listing {

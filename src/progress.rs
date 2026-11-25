@@ -24,6 +24,7 @@ use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use crate::app::Message;
 use crate::engine::create::{self, Format, Level};
+use crate::engine::edit;
 use crate::engine::extract::{self, Ask, Outcome, Request, Resolution};
 use crate::engine::{CodePage, Control, Error};
 use crate::fl;
@@ -70,6 +71,7 @@ pub enum Event {
     Unpacked(Arc<Result<Outcome, Error>>),
     Packed(Arc<Result<(), Error>>),
     Tested(Arc<Result<(), Error>>),
+    Edited(Arc<Result<(), Error>>),
 }
 
 /// Where the job stands.
@@ -267,6 +269,7 @@ enum Work {
         archive: PathBuf,
         password: Option<String>,
     },
+    Edit(edit::Request),
     Pack {
         form: Form,
         /// The archive being written, once the form is done.
@@ -338,6 +341,20 @@ impl Job {
         Self::with(Work::Test { archive, password }, Phase::Running)
     }
 
+    /// Adds to or deletes from an archive. With `ask_first`, the password is asked for before
+    /// anything runs: some of the archive is encrypted and none is known yet.
+    pub fn edit(request: edit::Request, ask_first: bool) -> Self {
+        let phase = if ask_first {
+            Phase::Password {
+                input: String::new(),
+                wrong: false,
+            }
+        } else {
+            Phase::Running
+        };
+        Self::with(Work::Edit(request), phase)
+    }
+
     pub fn pack(sources: Vec<PathBuf>) -> Self {
         Self::with(
             Work::Pack {
@@ -360,6 +377,10 @@ impl Job {
         }
     }
 
+    pub fn is_unpack(&self) -> bool {
+        matches!(self.work, Work::Unpack { .. })
+    }
+
     pub fn is_pack(&self) -> bool {
         matches!(self.work, Work::Pack { .. })
     }
@@ -367,7 +388,7 @@ impl Job {
     pub fn form_mut(&mut self) -> Option<&mut Form> {
         match &mut self.work {
             Work::Pack { form, .. } => Some(form),
-            Work::Unpack { .. } | Work::Test { .. } => None,
+            Work::Unpack { .. } | Work::Test { .. } | Work::Edit(_) => None,
         }
     }
 
@@ -375,6 +396,7 @@ impl Job {
     pub fn password(&self) -> Option<String> {
         match &self.work {
             Work::Unpack { password, .. } | Work::Test { password, .. } => password.clone(),
+            Work::Edit(request) => request.password.clone(),
             Work::Pack { .. } => None,
         }
     }
@@ -389,6 +411,7 @@ impl Job {
         match &self.work {
             Work::Unpack { archives, index, .. } => archives.get(*index).map(|a| file_name(a)).unwrap_or_default(),
             Work::Test { archive, .. } => file_name(archive),
+            Work::Edit(request) => file_name(&request.archive),
             Work::Pack { form, target } => target.as_deref().map_or_else(|| form.name.clone(), file_name),
         }
     }
@@ -417,6 +440,10 @@ impl Job {
                 return self.run(move |control, _| {
                     Event::Tested(Arc::new(extract::test(&archive, password.as_deref(), control)))
                 });
+            }
+            Work::Edit(request) => {
+                let request = request.clone();
+                return self.run(move |control, _| Event::Edited(Arc::new(edit::apply(&request, control))));
             }
             Work::Pack { .. } => return Task::none(),
         };
@@ -499,7 +526,7 @@ impl Job {
                 let (done, total) = (*index as f32, archives.len() as f32);
                 ((done + current) / total).clamp(0.0, 1.0)
             }
-            Work::Pack { .. } | Work::Test { .. } => current,
+            Work::Pack { .. } | Work::Test { .. } | Work::Edit(_) => current,
         }
     }
 
@@ -516,13 +543,15 @@ impl Job {
                 *password = None;
                 *index < archives.len()
             }
-            Work::Pack { .. } | Work::Test { .. } => false,
+            Work::Pack { .. } | Work::Test { .. } | Work::Edit(_) => false,
         }
     }
 
     pub fn set_password(&mut self, given: String) {
-        if let Work::Unpack { password, .. } | Work::Test { password, .. } = &mut self.work {
-            *password = Some(given);
+        match &mut self.work {
+            Work::Unpack { password, .. } | Work::Test { password, .. } => *password = Some(given),
+            Work::Edit(request) => request.password = Some(given),
+            Work::Pack { .. } => {}
         }
     }
 
@@ -544,6 +573,7 @@ impl Job {
         match self.work {
             Work::Pack { .. } => fl!("packing-title"),
             Work::Test { .. } => fl!("testing-title"),
+            Work::Edit(_) => fl!("updating-title"),
             Work::Unpack { .. } => fl!("progress-title"),
         }
     }
@@ -587,6 +617,7 @@ impl Job {
             }
             Work::Pack { .. } => fl!("packing", archive = self.archive_name()),
             Work::Test { .. } => fl!("testing", archive = self.archive_name()),
+            Work::Edit(_) => fl!("updating", archive = self.archive_name()),
         };
         widget::column::with_children([
             widget::text::body(what).into(),
@@ -627,7 +658,10 @@ impl Job {
             .title(fl!("password-title"))
             .body(fl!("password-body", archive = self.archive_name()))
             .control(control)
-            .primary_action(widget::button::suggested(fl!("unpack")).on_press(Message::PasswordSubmit))
+            .primary_action(
+                widget::button::suggested(if self.is_unpack() { fl!("unpack") } else { fl!("continue") })
+                    .on_press(Message::PasswordSubmit),
+            )
             .secondary_action(widget::button::standard(fl!("cancel")).on_press(Message::PasswordCancel))
             .into()
     }
@@ -648,6 +682,7 @@ impl Job {
             Work::Pack { .. } => fl!("pack-failed"),
             Work::Test { .. } if self.problems.is_empty() => fl!("test-passed"),
             Work::Test { .. } => fl!("test-failed"),
+            Work::Edit(_) => fl!("update-failed"),
             Work::Unpack { .. } => fl!("finished-title"),
         };
         widget::dialog()

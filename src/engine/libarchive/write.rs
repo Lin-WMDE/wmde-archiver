@@ -82,12 +82,12 @@ impl Writer {
     }
 
     pub fn dir(&mut self, name: &str, perm: u32, modified: Option<SystemTime>) -> Result<(), Error> {
-        self.header(name, ffi::AE_IFDIR, perm, Some(0), modified, None)?;
+        self.header(name, ffi::AE_IFDIR, perm, Some(0), modified, None, None)?;
         self.finish_entry()
     }
 
     pub fn symlink(&mut self, name: &str, target: &str, modified: Option<SystemTime>) -> Result<(), Error> {
-        self.header(name, ffi::AE_IFLNK, 0o777, Some(0), modified, Some(target))?;
+        self.header(name, ffi::AE_IFLNK, 0o777, Some(0), modified, Some(target), None)?;
         self.finish_entry()
     }
 
@@ -103,7 +103,7 @@ impl Writer {
         control: &Control,
         mut progress: impl FnMut(u64),
     ) -> Result<(), Error> {
-        self.header(name, ffi::AE_IFREG, perm, Some(size), modified, None)?;
+        self.header(name, ffi::AE_IFREG, perm, Some(size), modified, None, None)?;
         let mut buffer = vec![0u8; 256 * 1024];
         let mut left = size;
         while left > 0 {
@@ -123,6 +123,26 @@ impl Writer {
         self.finish_entry()
     }
 
+    /// A hard link to an entry written earlier.
+    pub fn hardlink(&mut self, name: &str, target: &str, perm: u32, modified: Option<SystemTime>) -> Result<(), Error> {
+        self.header(name, ffi::AE_IFREG, perm, Some(0), modified, None, Some(target))?;
+        self.finish_entry()
+    }
+
+    /// Starts a file whose data is then handed over in pieces with `data` and closed with
+    /// `end`: for copying an entry out of another archive.
+    pub fn begin_file(&mut self, name: &str, perm: u32, modified: Option<SystemTime>, size: u64) -> Result<(), Error> {
+        self.header(name, ffi::AE_IFREG, perm, Some(size), modified, None, None)
+    }
+
+    pub fn data(&mut self, data: &[u8]) -> Result<(), Error> {
+        self.write_data(data)
+    }
+
+    pub fn end(&mut self) -> Result<(), Error> {
+        self.finish_entry()
+    }
+
     /// Finishes the archive. Dropping a writer without this leaves a truncated file.
     pub fn close(self) -> Result<(), Error> {
         // SAFETY: valid handle, closed once.
@@ -138,9 +158,11 @@ impl Writer {
         size: Option<u64>,
         modified: Option<SystemTime>,
         target: Option<&str>,
+        hardlink: Option<&str>,
     ) -> Result<(), Error> {
         let name = cstring(name.as_bytes())?;
         let target = target.map(|t| cstring(t.as_bytes())).transpose()?;
+        let hardlink = hardlink.map(|t| cstring(t.as_bytes())).transpose()?;
         // SAFETY: the entry belongs to this writer and is reset before each use.
         unsafe {
             ffi::archive_entry_clear(self.entry);
@@ -160,6 +182,9 @@ impl Writer {
             }
             if let Some(target) = &target {
                 ffi::archive_entry_copy_symlink(self.entry, target.as_ptr());
+            }
+            if let Some(hardlink) = &hardlink {
+                ffi::archive_entry_copy_hardlink(self.entry, hardlink.as_ptr());
             }
             self.check(ffi::archive_write_header(self.archive, self.entry))
         }

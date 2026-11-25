@@ -35,9 +35,10 @@ fn command() -> Command {
     command
 }
 
-/// The password twice, as rar asks for it when creating: once, then again to confirm.
+/// The password for every prompt rar may show: once and again to confirm when creating,
+/// once more to read an archive whose names are encrypted. Lines nobody reads cost nothing.
 fn input(password: Option<&str>) -> String {
-    password.map_or_else(|| "\n".to_owned(), |password| format!("{password}\n{password}\n"))
+    password.map_or_else(|| "\n".to_owned(), |password| format!("{password}\n").repeat(3))
 }
 
 /// Packs `sources` into a new RAR archive at `target`, each under its own name.
@@ -65,10 +66,13 @@ pub fn create(
     judge(&run)
 }
 
-/// Adds `sources` to an existing RAR archive.
-pub fn add(archive: &Path, sources: &[PathBuf], password: Option<&str>, control: &Control) -> Result<(), Error> {
+/// Adds `sources` to an existing RAR archive, under the folder `into` (empty for the top).
+pub fn add(archive: &Path, sources: &[PathBuf], into: &str, password: Option<&str>, control: &Control) -> Result<(), Error> {
     let mut command = command();
     command.args(["a", "-ep1", "-ol", "-y"]);
+    if !into.is_empty() {
+        command.arg(format!("-ap{into}"));
+    }
     if password.is_some() {
         command.arg("-p");
     }

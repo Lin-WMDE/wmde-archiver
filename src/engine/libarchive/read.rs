@@ -149,6 +149,38 @@ impl Reader {
         format & ffi::ARCHIVE_FORMAT_BASE_MASK == ffi::ARCHIVE_FORMAT_ZIP
     }
 
+    /// The container to write a changed copy in: zip, or any tar. `None` for what is only read.
+    pub fn container(&self) -> Option<super::write::Container> {
+        // SAFETY: valid handle.
+        let format = unsafe { ffi::archive_format(self.archive) } & ffi::ARCHIVE_FORMAT_BASE_MASK;
+        match format {
+            ffi::ARCHIVE_FORMAT_ZIP => Some(super::write::Container::Zip),
+            ffi::ARCHIVE_FORMAT_TAR => Some(super::write::Container::Tar),
+            _ => None,
+        }
+    }
+
+    /// The compressor around the container, if this program can write it again.
+    pub fn compressor(&self) -> Option<super::write::Compressor> {
+        use super::write::Compressor;
+        // SAFETY: valid handle; filter 0 is the one nearest the reader.
+        let (count, code) = unsafe {
+            (
+                ffi::archive_filter_count(self.archive),
+                ffi::archive_filter_code(self.archive, 0),
+            )
+        };
+        // One filter is the plain file; two is a compressor over it; more is a chain.
+        match (count, code) {
+            (..=1, _) | (_, ffi::ARCHIVE_FILTER_NONE) => Some(Compressor::None),
+            (2, ffi::ARCHIVE_FILTER_GZIP) => Some(Compressor::Gzip),
+            (2, ffi::ARCHIVE_FILTER_BZIP2) => Some(Compressor::Bzip2),
+            (2, ffi::ARCHIVE_FILTER_XZ) => Some(Compressor::Xz),
+            (2, ffi::ARCHIVE_FILTER_ZSTD) => Some(Compressor::Zstd),
+            _ => None,
+        }
+    }
+
     /// A lone compressed file read through the raw format: one entry, no stored name.
     pub fn is_bare(&self) -> bool {
         // SAFETY: valid handle.

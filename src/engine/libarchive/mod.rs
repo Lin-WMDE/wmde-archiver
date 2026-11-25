@@ -26,6 +26,7 @@ pub fn list(path: &Path, password: Option<&str>, page: Option<CodePage>) -> Resu
 
     let zip = reader.is_zip();
     let bare = reader.is_bare();
+    let editable = !bare && reader.container().is_some() && reader.compressor().is_some();
     let code_page = page.or_else(|| names::detect(headers.iter().map(|h| h.raw.as_slice())));
     let entries = headers
         .into_iter()
@@ -60,6 +61,7 @@ pub fn list(path: &Path, password: Option<&str>, page: Option<CodePage>) -> Resu
         entries,
         code_page,
         backslashes: zip,
+        editable,
     })
 }
 

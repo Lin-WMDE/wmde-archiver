@@ -21,6 +21,7 @@ use cosmic::widget;
 use cosmic::widget::table::Entity;
 
 use crate::browser::{self, Browser, Column, Node, State};
+use crate::engine::edit::{self, Change};
 use crate::engine::extract::{Outcome, Resolution};
 use crate::engine::{CodePage, Error, Listing};
 use crate::fl;
@@ -90,6 +91,11 @@ pub enum Message {
     OpenArchive,
     Worker(Event),
     Listed(Arc<Result<Listing, Error>>),
+    /// Files to add, from the chooser or dropped on the window.
+    AddFiles(Vec<PathBuf>),
+    Dropped(Vec<PathBuf>),
+    DeleteConfirm,
+    DeleteCancel,
     UnlockInput(String),
     UnlockSubmit,
     OpenFolder(String),
@@ -129,6 +135,8 @@ pub struct App {
     unity: Option<unity::Sender>,
     modifiers: Modifiers,
     pending: Option<Pending>,
+    /// Paths inside the archive the delete question is about.
+    deleting: Option<Vec<String>>,
 }
 
 impl App {
@@ -258,6 +266,60 @@ impl App {
                 self.ask()
             }
         }
+    }
+
+    /// The archive changed: show it again, or say why it did not.
+    fn edited(&mut self, result: &Arc<Result<(), Error>>) -> Task<Message> {
+        let Some(job) = self.job.as_mut() else {
+            return Task::none();
+        };
+        match result.as_ref() {
+            Ok(()) => {
+                let end = self.end_job();
+                let reload = self.browser.as_mut().map_or_else(Task::none, Browser::load);
+                Task::batch([end, reload])
+            }
+            Err(Error::PasswordRequired | Error::WrongPassword) => {
+                let wrong = matches!(result.as_ref(), Err(Error::WrongPassword));
+                job.phase = Phase::Password {
+                    input: String::new(),
+                    wrong,
+                };
+                self.ask()
+            }
+            Err(Error::Cancelled) => self.end_job(),
+            Err(error) => {
+                job.record(progress::describe(error), Vec::new());
+                job.phase = Phase::Finished;
+                self.ask()
+            }
+        }
+    }
+
+    /// Starts a change of the archive shown.
+    fn change(&mut self, change: Change) -> Task<Message> {
+        let Some(browser) = &self.browser else {
+            return Task::none();
+        };
+        if !browser.is_ready() || !browser.editable() || self.job.is_some() {
+            return Task::none();
+        }
+        let ask_first = browser.password.is_none() && browser.any_encrypted();
+        let request = edit::Request {
+            archive: browser.archive.clone(),
+            change,
+            password: browser.password.clone(),
+            code_page: browser.code_page(),
+            hide_names: browser.hides_names,
+        };
+        let mut job = Job::edit(request, ask_first);
+        if ask_first {
+            self.job = Some(job);
+            return self.ask();
+        }
+        let task = job.start();
+        self.job = Some(job);
+        task
     }
 
     fn tested(&mut self, result: &Arc<Result<(), Error>>) -> Task<Message> {
@@ -400,7 +462,14 @@ impl App {
                 let job = Job::test(browser.archive.clone(), browser.password.clone());
                 self.start_job(job)
             }
-            Command::Add | Command::Delete => Task::none(),
+            Command::Add => ask_files(),
+            Command::Delete => {
+                let selection = browser.selection();
+                if !selection.is_empty() {
+                    self.deleting = Some(selection);
+                }
+                Task::none()
+            }
         }
     }
 
@@ -415,6 +484,7 @@ impl App {
             Key::Named(Named::Backspace) => {
                 browser.up();
             }
+            Key::Named(Named::Delete) => return self.command(Command::Delete),
             Key::Named(Named::Enter) => {
                 let selected = browser.selection();
                 if let [path] = selected.as_slice()
@@ -431,9 +501,11 @@ impl App {
 
     fn command_enabled(&self, command: Command) -> bool {
         let ready = self.browser.as_ref().is_some_and(Browser::is_ready) && self.job.is_none();
+        let editable = ready && self.browser.as_ref().is_some_and(Browser::editable);
         match command {
             Command::Extract | Command::Test => ready,
-            Command::Add | Command::Delete => false,
+            Command::Add => editable,
+            Command::Delete => editable && self.browser.as_ref().is_some_and(|b| !b.selection().is_empty()),
         }
     }
 
@@ -483,6 +555,7 @@ impl cosmic::Application for App {
             unity: Some(unity::spawn()),
             modifiers: Modifiers::empty(),
             pending: None,
+            deleting: None,
         };
         let task = match flags {
             Flags::Browse(archive) => {
@@ -595,6 +668,18 @@ impl cosmic::Application for App {
                     }
                 }
             }
+            Message::AddFiles(files) | Message::Dropped(files) => {
+                let into = self.browser.as_ref().map(|browser| browser.folder.clone()).unwrap_or_default();
+                if !files.is_empty() {
+                    return self.change(Change::Add { sources: files, into });
+                }
+            }
+            Message::DeleteConfirm => {
+                if let Some(names) = self.deleting.take() {
+                    return self.change(Change::Delete { names });
+                }
+            }
+            Message::DeleteCancel => self.deleting = None,
             Message::UnlockInput(text) => {
                 if let Some(State::Locked { input, .. }) = self.browser.as_mut().map(|b| &mut b.state) {
                     *input = text;
@@ -650,6 +735,7 @@ impl cosmic::Application for App {
             Message::Worker(Event::Unpacked(result)) => return self.finished(&result),
             Message::Worker(Event::Packed(result)) => return self.packed(&result),
             Message::Worker(Event::Tested(result)) => return self.tested(&result),
+            Message::Worker(Event::Edited(result)) => return self.edited(&result),
             Message::FormName(name) => {
                 if let Some(form) = self.job.as_mut().and_then(Job::form_mut) {
                     form.name = name;
@@ -702,6 +788,10 @@ impl cosmic::Application for App {
             }
             Message::PasswordCancel => {
                 if let Some(job) = self.job.as_mut() {
+                    // Unpacking several archives goes on with the next; anything else stops.
+                    if !job.is_unpack() {
+                        return self.end_job();
+                    }
                     job.record(fl!("password-skipped"), Vec::new());
                     return self.next();
                 }
@@ -746,6 +836,23 @@ impl cosmic::Application for App {
             }
         }
         Task::none()
+    }
+
+    /// The delete question, over the archive window.
+    fn dialog(&self) -> Option<Element<'_, Self::Message>> {
+        let names = self.deleting.as_ref()?;
+        let body = match names.as_slice() {
+            [only] => fl!("delete-one", name = only.rsplit('/').next().unwrap_or(only)),
+            _ => fl!("delete-many", count = names.len()),
+        };
+        Some(
+            widget::dialog()
+                .title(fl!("delete-title"))
+                .body(body)
+                .primary_action(widget::button::destructive(fl!("delete")).on_press(Message::DeleteConfirm))
+                .secondary_action(widget::button::standard(fl!("cancel")).on_press(Message::DeleteCancel))
+                .into(),
+        )
     }
 
     fn view(&self) -> Element<'_, Self::Message> {
@@ -810,6 +917,21 @@ fn ask_folder(start: Option<PathBuf>) -> Task<Message> {
             .ok()
             .and_then(|response| response.url().to_file_path().ok());
         Message::FolderChosen(chosen)
+    })
+}
+
+/// The file chooser for files to add to the archive shown.
+fn ask_files() -> Task<Message> {
+    cosmic::task::future(async move {
+        let chosen = cosmic::dialog::file_chooser::open::Dialog::new()
+            .title(fl!("add-files"))
+            .accept_label(fl!("add"))
+            .modal(false)
+            .open_files()
+            .await
+            .map(|response| response.urls().iter().filter_map(|url| url.to_file_path().ok()).collect())
+            .unwrap_or_default();
+        Message::AddFiles(chosen)
     })
 }
 

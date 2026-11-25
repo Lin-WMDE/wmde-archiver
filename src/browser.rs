@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use cosmic::iced::alignment::Horizontal;
+use cosmic::iced::clipboard::mime::AllowedMimeTypes;
 use cosmic::iced::{Alignment, Length};
 use cosmic::prelude::*;
 use cosmic::widget::icon::IconFallback;
@@ -307,6 +308,9 @@ pub struct Browser {
     sort: (Column, bool),
     /// The row a Shift click extends from.
     anchor: Option<Entity>,
+    /// The listing itself needed the password: a 7z with encrypted names, which a change
+    /// has to keep encrypted.
+    pub hides_names: bool,
 }
 
 impl Browser {
@@ -322,6 +326,7 @@ impl Browser {
             password: None,
             sort: (Column::Name, true),
             anchor: None,
+            hides_names: false,
         }
     }
 
@@ -358,6 +363,7 @@ impl Browser {
                 self.rebuild();
             }
             Err(Error::PasswordRequired) => {
+                self.hides_names = true;
                 self.state = State::Locked {
                     input: String::new(),
                     wrong: false,
@@ -371,6 +377,18 @@ impl Browser {
             }
             Err(error) => self.state = State::Failed(crate::progress::describe(error)),
         }
+    }
+
+    /// Whether files can be added to and deleted from this archive here.
+    pub fn editable(&self) -> bool {
+        self.listing.as_ref().is_some_and(|listing| listing.editable)
+    }
+
+    /// Whether anything in it is encrypted: a change then needs the password first.
+    pub fn any_encrypted(&self) -> bool {
+        self.listing
+            .as_ref()
+            .is_some_and(|listing| listing.entries.iter().any(|entry| entry.encrypted))
     }
 
     pub fn code_page(&self) -> Option<CodePage> {
@@ -552,7 +570,7 @@ impl Browser {
                     .spacing(spacing.space_xxxs)
                     .width(Length::Fill)
                     .height(Length::Fill);
-                widget::column::with_capacity(2)
+                let content = widget::column::with_capacity(2)
                     .spacing(spacing.space_xxs)
                     .padding(cosmic::iced::Padding {
                         top: 0.0,
@@ -561,8 +579,12 @@ impl Browser {
                         left: f32::from(spacing.space_xxs),
                     })
                     .push(self.crumbs())
-                    .push(list)
-                    .into()
+                    .push(list);
+                // Files dropped anywhere on the list go into the folder it shows.
+                widget::dnd_destination::dnd_destination_for_data::<Dropped, Message>(content, |dropped, _| {
+                    Message::Dropped(dropped.map(|dropped| dropped.0).unwrap_or_default())
+                })
+                .into()
             }
         }
     }
@@ -593,6 +615,32 @@ impl Browser {
             row = row.push(separator()).push(crumb(part.to_owned(), path.clone()));
         }
         row.into()
+    }
+}
+
+/// Files dropped on the window, as `text/uri-list`.
+#[derive(Clone, Debug)]
+pub struct Dropped(pub Vec<PathBuf>);
+
+impl AllowedMimeTypes for Dropped {
+    fn allowed() -> Cow<'static, [String]> {
+        Cow::Owned(vec!["text/uri-list".to_owned()])
+    }
+}
+
+impl TryFrom<(Vec<u8>, String)> for Dropped {
+    type Error = Box<dyn std::error::Error>;
+
+    fn try_from((data, _): (Vec<u8>, String)) -> Result<Self, Self::Error> {
+        let text = std::str::from_utf8(&data)?;
+        let mut paths = Vec::new();
+        // Comment lines start with `#`; anything but a local file is not something to add.
+        for line in text.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#')) {
+            if let Ok(path) = url::Url::parse(line)?.to_file_path() {
+                paths.push(path);
+            }
+        }
+        Ok(Dropped(paths))
     }
 }
 

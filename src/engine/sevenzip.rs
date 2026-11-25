@@ -26,8 +26,12 @@ fn command() -> Command {
 }
 
 /// Runs 7z with the password, or an empty line, on its standard input.
+///
+/// Changing an encrypted archive asks twice - once to open the old one, once for the new one
+/// it writes - so the password goes in three times; lines nobody reads cost nothing.
 fn run(command: Command, password: Option<&str>, control: Option<&Control>, progress: bool) -> Result<Run, Error> {
-    tool::run(command, &format!("{}\n", password.unwrap_or("")), control, progress)
+    let input = password.map_or_else(|| "\n".to_owned(), |password| format!("{password}\n").repeat(3));
+    tool::run(command, &input, control, progress)
 }
 
 /// Turns what 7z said into an error, or `None` when the run counts as a success: exit 0,
@@ -88,6 +92,8 @@ pub fn list(path: &Path, password: Option<&str>) -> Result<Listing, Error> {
         entries: parse_listing(&String::from_utf8_lossy(&run.stdout)),
         code_page: None,
         backslashes: false,
+        // 7z itself rewrites a 7z; RAR needs RARLAB's program.
+        editable: !super::format::is_rar(path)? || super::rar::available(),
     })
 }
 
@@ -238,6 +244,90 @@ pub(super) fn strict(run: &Run, password: Option<&str>) -> Result<(), Error> {
         return Err(Error::Tool(warning.to_owned()));
     }
     judge(run, password).map_or(Ok(()), Err)
+}
+
+/// Deletes `names` (paths inside the archive; a folder goes with what is under it).
+pub fn delete(
+    archive: &Path,
+    names: &[String],
+    password: Option<&str>,
+    hide_names: bool,
+    control: &Control,
+) -> Result<(), Error> {
+    let mut command = command();
+    command.args(["d", "-bso0", "-bsp1", "-spd", "-y"]);
+    secret(&mut command, password, hide_names);
+    command.arg("--").arg(archive).args(names);
+    let run = run(command, password, Some(control), true)?;
+    strict(&run, password)
+}
+
+/// Adds `sources` under the folder `into` of the archive (empty for the top).
+///
+/// 7z names an added file after its last path component and has no switch to put it
+/// elsewhere, so for a folder inside the archive the sources are laid out under that path in
+/// a scratch folder, as links, and added from there. 7z follows those links and stores what
+/// they point at.
+pub fn add(
+    archive: &Path,
+    sources: &[PathBuf],
+    into: &str,
+    password: Option<&str>,
+    hide_names: bool,
+    control: &Control,
+) -> Result<(), Error> {
+    let mut command = command();
+    command.args(["a", "-bso0", "-bsp1", "-spd", "-y"]);
+    secret(&mut command, password, hide_names);
+    let scratch;
+    if into.is_empty() {
+        command.arg("-snl").arg("--").arg(archive).args(sources);
+    } else {
+        scratch = Scratch::new()?;
+        let folder = scratch.0.join(into);
+        std::fs::create_dir_all(&folder)?;
+        for source in sources {
+            if let Some(name) = source.file_name() {
+                std::os::unix::fs::symlink(source, folder.join(name))?;
+            }
+        }
+        let top = into.split('/').next().unwrap_or(into);
+        command.current_dir(&scratch.0).arg("--").arg(archive).arg(top);
+    }
+    let run = run(command, password, Some(control), true)?;
+    strict(&run, password)
+}
+
+/// The password switches: a bare -p reads it from standard input; -mhe keeps the names
+/// encrypted when the archive had them so, since 7z writes a new archive either way.
+fn secret(command: &mut Command, password: Option<&str>, hide_names: bool) {
+    if password.is_some() {
+        command.arg("-p");
+        if hide_names {
+            command.arg("-mhe=on");
+        }
+    }
+}
+
+/// A folder under the temporary directory, removed with what is in it.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Result<Self, Error> {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|since| since.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!("wmde-archiver-{}-{nanos:x}", std::process::id()));
+        std::fs::create_dir(&path)?;
+        Ok(Scratch(path))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// Whether the 7z program is installed. The package depends on it, so `false` means a

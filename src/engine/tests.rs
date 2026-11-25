@@ -496,3 +496,99 @@ fn an_existing_target_is_never_replaced() {
     // No partial archive is left next to it.
     assert!(fs::read_dir(&temp.0).unwrap().all(|item| !item.unwrap().file_name().to_string_lossy().starts_with(".wmde-archiver")));
 }
+
+use super::edit::{self, Change};
+
+fn change(archive: &Path, change: Change, password: Option<&str>, hide_names: bool) -> Result<(), Error> {
+    let request = edit::Request {
+        archive: archive.to_path_buf(),
+        change,
+        password: password.map(str::to_owned),
+        code_page: None,
+        hide_names,
+    };
+    edit::apply(&request, &Control::default())
+}
+
+fn paths(archive: &Path, password: Option<&str>) -> Vec<String> {
+    let mut paths: Vec<_> = super::list(archive, password, None)
+        .unwrap()
+        .entries
+        .into_iter()
+        .filter_map(|entry| entry.path)
+        .collect();
+    paths.sort();
+    paths
+}
+
+#[test]
+fn zip_and_tar_take_additions_and_deletions() {
+    let temp = Temp::new("edit");
+    let sources = source_tree(&temp);
+    let extra = temp.join("extra.txt");
+    fs::write(&extra, b"added later").unwrap();
+    for format in [Format::Zip, Format::TarZst] {
+        let archive = temp.join(&format!("edit{}", format.extension()));
+        pack(&sources, &archive, format, Level::Normal, None, false).unwrap();
+        assert!(super::list(&archive, None, None).unwrap().editable);
+
+        change(&archive, Change::Add { sources: vec![extra.clone()], into: "album".into() }, None, false).unwrap();
+        assert_eq!(
+            paths(&archive, None),
+            ["album", "album/cover", "album/extra.txt", "album/photo.txt", "readme.txt"],
+            "{format:?}"
+        );
+
+        // A folder goes with everything under it.
+        change(&archive, Change::Delete { names: vec!["album".into()] }, None, false).unwrap();
+        assert_eq!(paths(&archive, None), ["readme.txt"], "{format:?}");
+
+        let out = temp.join(&format!("edit-out-{}", format.key()));
+        unpack(&archive, &out, None, false).unwrap();
+        assert_eq!(fs::read(out.join("readme.txt")).unwrap(), b"read me");
+        assert!(fs::read_dir(&temp.0).unwrap().all(|i| !i.unwrap().file_name().to_string_lossy().starts_with(".wmde-archiver")));
+    }
+}
+
+#[test]
+fn an_encrypted_zip_stays_encrypted() {
+    let temp = Temp::new("editpw");
+    let sources = source_tree(&temp);
+    let archive = temp.join("locked.zip");
+    pack(&sources, &archive, Format::Zip, Level::Normal, Some("ключ"), false).unwrap();
+    assert!(matches!(
+        change(&archive, Change::Delete { names: vec!["readme.txt".into()] }, None, false),
+        Err(Error::PasswordRequired)
+    ));
+    change(&archive, Change::Delete { names: vec!["readme.txt".into()] }, Some("ключ"), false).unwrap();
+    let listing = super::list(&archive, None, None).unwrap();
+    assert!(listing.entries.iter().filter(|e| e.kind == Kind::File).all(|e| e.encrypted));
+    assert!(matches!(unpack(&archive, &temp.join("o1"), None, false), Err(Error::PasswordRequired)));
+    unpack(&archive, &temp.join("o2"), Some("ключ"), false).unwrap();
+    assert_eq!(tree(&temp.join("o2")), ["album/", "album/cover", "album/photo.txt"]);
+}
+
+#[test]
+fn seven_zip_takes_additions_and_deletions() {
+    if seven_zip().is_none() {
+        return;
+    }
+    let temp = Temp::new("edit7z");
+    let sources = source_tree(&temp);
+    let extra = temp.join("extra.txt");
+    fs::write(&extra, b"added later").unwrap();
+    let archive = temp.join("edit.7z");
+    pack(&sources, &archive, Format::SevenZip, Level::Fast, Some("ключ"), true).unwrap();
+
+    change(&archive, Change::Add { sources: vec![extra.clone()], into: "album".into() }, Some("ключ"), true).unwrap();
+    change(&archive, Change::Add { sources: vec![extra], into: String::new() }, Some("ключ"), true).unwrap();
+    // The names are still hidden.
+    assert!(matches!(super::list(&archive, None, None), Err(Error::PasswordRequired)));
+    assert_eq!(
+        paths(&archive, Some("ключ")),
+        ["album", "album/cover", "album/extra.txt", "album/photo.txt", "extra.txt", "readme.txt"]
+    );
+
+    change(&archive, Change::Delete { names: vec!["album".into()] }, Some("ключ"), true).unwrap();
+    assert_eq!(paths(&archive, Some("ключ")), ["extra.txt", "readme.txt"]);
+}

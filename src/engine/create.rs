@@ -142,7 +142,7 @@ pub fn create(request: &Request, control: &Control) -> Result<(), Error> {
 
 /// `.wmde-archiver-<pid>-photos.zip` next to `photos.zip`: hidden, and still ending in the
 /// archive's own extension, which RARLAB's program would otherwise add on its own.
-fn partial_path(target: &Path) -> PathBuf {
+pub(super) fn partial_path(target: &Path) -> PathBuf {
     let name = target
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -150,49 +150,53 @@ fn partial_path(target: &Path) -> PathBuf {
     target.with_file_name(format!(".wmde-archiver-{}-{name}", std::process::id()))
 }
 
-/// zip and tar through libarchive.
-fn pack(request: &Request, partial: &Path, password: Option<&str>, control: &Control) -> Result<(), Error> {
-    let level = request.level;
-    let gzip = |store, fast, normal, max| match level {
+/// libarchive's options for a container under a compressor at a level.
+pub(super) fn options(container: Container, compressor: Compressor, level: Level) -> String {
+    let pick = |store, fast, normal, max| match level {
         Level::Store => store,
         Level::Fast => fast,
         Level::Normal => normal,
         Level::Maximum => max,
     };
-    let (container, compressor, options) = match request.format {
-        Format::Zip => (
-            Container::Zip,
-            Compressor::None,
-            match level {
-                Level::Store => "zip:compression=store".to_owned(),
-                _ => format!("zip:compression=deflate,zip:compression-level={}", gzip(0, 1, 6, 9)),
-            },
-        ),
-        Format::TarZst => (
-            Container::Tar,
-            Compressor::Zstd,
-            format!("zstd:compression-level={},zstd:threads=0", gzip(1, 1, 3, 19)),
-        ),
-        Format::TarXz => (
-            Container::Tar,
-            Compressor::Xz,
-            format!("xz:compression-level={},xz:threads=0", gzip(0, 1, 6, 9)),
-        ),
-        Format::TarGz => (
-            Container::Tar,
-            Compressor::Gzip,
-            format!("gzip:compression-level={}", gzip(0, 1, 6, 9)),
-        ),
+    match (container, compressor) {
+        (Container::Zip, _) => match level {
+            Level::Store => "zip:compression=store".to_owned(),
+            _ => format!("zip:compression=deflate,zip:compression-level={}", pick(0, 1, 6, 9)),
+        },
+        (Container::Tar, Compressor::Zstd) => {
+            format!("zstd:compression-level={},zstd:threads=0", pick(1, 1, 3, 19))
+        }
+        (Container::Tar, Compressor::Xz) => format!("xz:compression-level={},xz:threads=0", pick(0, 1, 6, 9)),
+        (Container::Tar, Compressor::Gzip) => format!("gzip:compression-level={}", pick(0, 1, 6, 9)),
+        (Container::Tar, Compressor::Bzip2) => format!("bzip2:compression-level={}", pick(1, 1, 9, 9)),
+        (Container::Tar, Compressor::None) => String::new(),
+    }
+}
+
+/// zip and tar through libarchive.
+fn pack(request: &Request, partial: &Path, password: Option<&str>, control: &Control) -> Result<(), Error> {
+    let (container, compressor) = match request.format {
+        Format::Zip => (Container::Zip, Compressor::None),
+        Format::TarZst => (Container::Tar, Compressor::Zstd),
+        Format::TarXz => (Container::Tar, Compressor::Xz),
+        Format::TarGz => (Container::Tar, Compressor::Gzip),
         Format::SevenZip | Format::Rar => unreachable!("packed by their own programs"),
     };
+    let options = options(container, compressor, request.level);
 
-    let items = collect(&request.sources)?;
+    let items = collect(&request.sources, "")?;
     let total: u64 = items.iter().filter(|item| item.kind == ItemKind::File).map(|item| item.size).sum();
     control.set_total(total.max(1));
     let mut done = 0u64;
 
     let mut writer = Writer::create(partial, container, compressor, &options, password)?;
-    for item in &items {
+    write_items(&mut writer, &items, control, &mut done)?;
+    writer.close()
+}
+
+/// Writes collected items, counting their bytes into `done`.
+pub(super) fn write_items(writer: &mut Writer, items: &[Item], control: &Control, done: &mut u64) -> Result<(), Error> {
+    for item in items {
         if control.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -203,42 +207,44 @@ fn pack(request: &Request, partial: &Path, password: Option<&str>, control: &Con
             ItemKind::File => {
                 let mut file = fs::File::open(&item.path)?;
                 writer.file(&item.name, item.perm, item.modified, item.size, &mut file, control, |n| {
-                    done += n;
-                    control.set_done(done);
+                    *done += n;
+                    control.set_done(*done);
                 })?;
             }
         }
     }
-    writer.close()
+    Ok(())
 }
 
 #[derive(Debug, Eq, PartialEq)]
-enum ItemKind {
+pub(super) enum ItemKind {
     File,
     Dir,
     Link(String),
 }
 
 #[derive(Debug)]
-struct Item {
-    path: PathBuf,
+pub(super) struct Item {
+    pub path: PathBuf,
     /// The name inside the archive: relative, `/`-separated.
-    name: String,
-    kind: ItemKind,
-    size: u64,
-    perm: u32,
-    modified: Option<std::time::SystemTime>,
+    pub name: String,
+    pub kind: ItemKind,
+    pub size: u64,
+    pub perm: u32,
+    pub modified: Option<std::time::SystemTime>,
 }
 
-/// Everything under the sources, folders before what they hold. Links are kept as links and
-/// never followed; sockets, pipes and devices are not packed.
-fn collect(sources: &[PathBuf]) -> Result<Vec<Item>, Error> {
+/// Everything under the sources, folders before what they hold, named under `into` (a
+/// folder inside the archive, empty for the top). Links are kept as links and never
+/// followed; sockets, pipes and devices are not packed.
+pub(super) fn collect(sources: &[PathBuf], into: &str) -> Result<Vec<Item>, Error> {
     let mut items = Vec::new();
     for source in sources {
         let name = source
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .ok_or_else(|| Error::Io(io::ErrorKind::InvalidInput.into()))?;
+        let name = if into.is_empty() { name } else { format!("{into}/{name}") };
         walk(source, name, &mut items)?;
     }
     Ok(items)

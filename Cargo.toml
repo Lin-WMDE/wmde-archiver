@@ -14,6 +14,8 @@ libc = "0.2"
 encoding_rs = "0.8"
 # The icon of a file inside an archive, guessed from its name; already in the graph.
 mime_guess = "2.0.5"
+# file:// lists of files dropped on the window; already in the graph.
+url = "2.5"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 # The worker hands questions and its result to the window over a tokio channel; the panel
