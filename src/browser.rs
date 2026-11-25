@@ -743,7 +743,9 @@ impl Browser {
                 let generation = self.generation;
                 let binds = key_binds.clone();
                 let list = widget::table(&self.table)
+                    // The file manager's list: 32 px icons, 8 px to the name, a 28 px header.
                     .icon_size(32)
+                    .icon_spacing(spacing.space_xxs)
                     .header_height(28.0)
                     .on_item_left_click(move |entity| Message::RowClick(generation, entity))
                     .on_item_double_click(move |entity| Message::RowOpen(generation, entity))

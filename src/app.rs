@@ -523,8 +523,12 @@ impl App {
 
     /// A key the window did not take: a command's key, or moving through the folders.
     fn key(&mut self, key: &Key, physical: Option<&Physical>, modifiers: Modifiers) -> Task<Message> {
-        // Dialogs over the window take their keys themselves.
+        // A dialog over the window takes the keys; Escape closes it, as its Close or Cancel.
         if self.info || self.deleting.is_some() {
+            if matches!(key, Key::Named(Named::Escape)) {
+                self.info = false;
+                self.deleting = None;
+            }
             return Task::none();
         }
         let bound = self
