@@ -1,0 +1,13 @@
+[Desktop Entry]
+Name=Archiver
+Name[uk]=Архіватор
+Comment=Open, unpack and create archives
+Comment[uk]=Перегляд, розпакування і створення архівів
+Exec=wmde-archiver %F
+Terminal=false
+Type=Application
+StartupNotify=true
+Icon=fun.wmde.Archiver
+Categories=Utility;Archiving;Compression;
+Keywords=WMDE;Archive;Zip;7z;Rar;Tar;Compress;Extract;
+Keywords[uk]=WMDE;Архів;Zip;7z;Rar;Tar;Стиснути;Розпакувати;
