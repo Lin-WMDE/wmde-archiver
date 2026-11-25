@@ -12,7 +12,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use super::libarchive::write::{Compressor, Container, Writer};
-use super::{Control, Error, disk, rar, sevenzip};
+use super::{Control, Error, disk, extract, rar, sevenzip};
 
 /// The formats a new archive can take, in the order the form offers them.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -115,6 +115,53 @@ pub struct Request {
     pub hide_names: bool,
 }
 
+/// What happens once the new archive is written.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct After {
+    /// Read the new archive through to check it.
+    pub test: bool,
+    /// Move the packed files to the trash - only once the archive is written and, when it is
+    /// tested, has passed.
+    pub trash: bool,
+}
+
+/// The step of packing that failed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Step {
+    Create,
+    Test,
+    Trash,
+}
+
+/// Writes the archive, then does what `after` asks. A step runs only when every step before
+/// it succeeded, so the packed files stay where they are unless the archive is there - and
+/// read back whole, when asked to be.
+pub fn pack(request: &Request, after: After, control: &Control) -> Result<(), (Step, Error)> {
+    pack_with(request, after, control, extract::test, trash)
+}
+
+pub(super) fn pack_with(
+    request: &Request,
+    after: After,
+    control: &Control,
+    test: impl FnOnce(&Path, Option<&str>, &Control) -> Result<(), Error>,
+    trash: impl FnOnce(&[PathBuf]) -> Result<(), Error>,
+) -> Result<(), (Step, Error)> {
+    create(request, control).map_err(|error| (Step::Create, error))?;
+    if after.test {
+        test(&request.target, request.password.as_deref(), control).map_err(|error| (Step::Test, error))?;
+    }
+    if after.trash {
+        trash(&request.sources).map_err(|error| (Step::Trash, error))?;
+    }
+    Ok(())
+}
+
+/// Moves files to the trash of the file manager, as its own Delete does.
+fn trash(sources: &[PathBuf]) -> Result<(), Error> {
+    ::trash::delete_all(sources).map_err(|error| Error::Tool(error.to_string()))
+}
+
 pub fn create(request: &Request, control: &Control) -> Result<(), Error> {
     if fs::symlink_metadata(&request.target).is_ok() {
         return Err(Error::Io(io::ErrorKind::AlreadyExists.into()));
@@ -129,7 +176,7 @@ pub fn create(request: &Request, control: &Control) -> Result<(), Error> {
             sevenzip::create(&request.sources, &partial, request.level, password, request.hide_names, control)
         }
         Format::Rar => rar::create(&request.sources, &partial, request.level, password, request.hide_names, control),
-        _ => pack(request, &partial, password, control),
+        _ => write_libarchive(request, &partial, password, control),
     };
     match result.and_then(|()| disk::rename_noreplace(&partial, &request.target)) {
         Ok(()) => Ok(()),
@@ -174,7 +221,7 @@ pub(super) fn options(container: Container, compressor: Compressor, level: Level
 }
 
 /// zip and tar through libarchive.
-fn pack(request: &Request, partial: &Path, password: Option<&str>, control: &Control) -> Result<(), Error> {
+fn write_libarchive(request: &Request, partial: &Path, password: Option<&str>, control: &Control) -> Result<(), Error> {
     let (container, compressor) = match request.format {
         Format::Zip => (Container::Zip, Compressor::None),
         Format::TarZst => (Container::Tar, Compressor::Zstd),

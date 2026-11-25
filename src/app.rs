@@ -2,71 +2,42 @@
 
 //! The application. It runs in one of two shapes:
 //!
-//! - an archive window: the archive's name in the title bar, the commands on the strip under
-//!   it, then the path inside the archive and the list of what lies there. What it starts -
-//!   unpacking, a test, opening a file - runs in the progress window beside it;
+//! - an archive window: the archive's name in the title bar, the menu bar on the strip under
+//!   it, then the file manager's address row, the list of what lies in the folder shown and
+//!   the status bar. What it starts - unpacking, a test, opening a file - runs in the
+//!   progress window beside it;
 //! - a job without a main window, started by the file manager: the progress window opens
 //!   when the job has run long enough or has something to ask, and the process ends with it.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::Arc;
 use std::time::Duration;
 
 use cosmic::app::{Core, Settings, Task};
-use cosmic::iced::keyboard::{self, Key, Modifiers, key::Named};
+use cosmic::iced::keyboard::{self, Key, Modifiers, key::Named, key::Physical};
 use cosmic::iced::{Length, Limits, Size, Subscription, event, window};
 use cosmic::ApplicationExt;
 use cosmic::prelude::*;
 use cosmic::widget;
 use cosmic::widget::about::About;
+use cosmic::widget::menu::KeyBind;
 use cosmic::widget::table::Entity;
 
 use crate::browser::{self, Browser, Column, Node, State};
+use crate::engine::create::Step;
 use crate::engine::edit::{self, Change};
 use crate::engine::extract::{Outcome, Resolution};
-use crate::engine::{CodePage, Error, Listing};
+use crate::engine::{Error, Listing};
 use crate::fl;
+use crate::menu::{self, Action};
 use crate::progress::{self, Event, Job, PROGRESS_APP_ID, Phase};
 use crate::unity;
 
 /// The archive window's app id: the basename of `res/fun.wmde.Archiver.desktop` and its
 /// `Icon=`, and the name the settings are kept under.
 pub const APP_ID: &str = "fun.wmde.Archiver";
-
-/// The code pages the strip offers for names that are not UTF-8, in `CodePage::ALL` order.
-const PAGES: [&str; 2] = ["CP866", "CP1251"];
-
-/// The commands on the strip, in the order they stand there.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Command {
-    Add,
-    Extract,
-    Test,
-    Delete,
-}
-
-impl Command {
-    const ALL: [Self; 4] = [Self::Add, Self::Extract, Self::Test, Self::Delete];
-
-    fn label(self) -> String {
-        match self {
-            Self::Add => fl!("add"),
-            Self::Extract => fl!("extract"),
-            Self::Test => fl!("test"),
-            Self::Delete => fl!("delete"),
-        }
-    }
-
-    fn icon(self) -> &'static str {
-        match self {
-            Self::Add => "add-files-to-archive-symbolic",
-            Self::Extract => "extract-archive-symbolic",
-            Self::Test => "check-outlined-symbolic",
-            Self::Delete => "edit-delete-symbolic",
-        }
-    }
-}
 
 /// How the process starts.
 pub enum Flags {
@@ -85,7 +56,10 @@ struct Pending {
 
 #[derive(Clone, Debug)]
 pub enum Message {
-    Command(Command),
+    /// A command from the menu bar, a context menu or a key.
+    Menu(Action),
+    /// A menu opening as a surface of its own.
+    Surface(cosmic::surface::Action<Message>),
     /// Redraws a running job and moves its progress to the panel.
     Tick,
     FolderChosen(Option<PathBuf>),
@@ -103,9 +77,15 @@ pub enum Message {
     OpenFolder(String),
     RowClick(u64, Entity),
     RowOpen(u64, Entity),
+    /// A right click on a row, before its context menu opens.
+    RowPress(u64, Entity),
+    GoBack,
+    GoForward,
+    GoUp,
+    InfoClose,
     Sort(Column),
-    Encoding(usize),
-    Key(Key, Modifiers),
+    /// A key nobody took, in the window it was pressed in.
+    Key(window::Id, Key, Option<Physical>, Modifiers),
     Modifiers(Modifiers),
     PasswordInput(String),
     PasswordSubmit,
@@ -117,10 +97,13 @@ pub enum Message {
     FormLevel(usize),
     FormPassword(String),
     FormHideNames(bool),
+    FormBrowse,
+    FormFolder(Option<PathBuf>),
+    FormTest(bool),
+    FormTrash(bool),
     FormCreate,
     Cancel,
     Close,
-    About,
     WindowDrag(window::Id),
     /// A close asked for while the window still exists.
     WindowCloseRequest(window::Id),
@@ -140,6 +123,9 @@ pub struct App {
     pending: Option<Pending>,
     /// Paths inside the archive the delete question is about.
     deleting: Option<Vec<String>>,
+    /// The information dialog is open.
+    info: bool,
+    key_binds: HashMap<KeyBind, Action>,
     about: About,
 }
 
@@ -261,14 +247,19 @@ impl App {
         self.ask()
     }
 
-    fn packed(&mut self, result: &Arc<Result<(), Error>>) -> Task<Message> {
+    fn packed(&mut self, result: &Arc<Result<(), (Step, Error)>>) -> Task<Message> {
         let Some(job) = self.job.as_mut() else {
             return Task::none();
         };
         match result.as_ref() {
-            Ok(()) | Err(Error::Cancelled) => self.end_job(),
-            Err(error) => {
+            Ok(()) | Err((_, Error::Cancelled)) => self.end_job(),
+            Err((step, error)) => {
                 job.record(progress::describe(error), Vec::new());
+                job.report_title = match step {
+                    Step::Create => None,
+                    Step::Test => Some(fl!("pack-test-failed")),
+                    Step::Trash => Some(fl!("pack-trash-failed")),
+                };
                 job.phase = Phase::Finished;
                 self.ask()
             }
@@ -450,15 +441,52 @@ impl App {
         }
     }
 
-    fn command(&mut self, command: Command) -> Task<Message> {
+    /// What the commands can act on right now.
+    fn menu_state(&self) -> menu::State {
+        let idle = self.job.is_none();
         let Some(browser) = &self.browser else {
-            return Task::none();
+            return menu::State::default();
         };
-        if !browser.is_ready() || self.job.is_some() {
-            return Task::none();
+        let ready = idle && browser.is_ready();
+        menu::State {
+            ready,
+            editable: ready && browser.editable(),
+            selected: browser.selected_count(),
+            open: idle && !matches!(browser.state, State::Loading),
+            code_page: browser.code_page(),
         }
-        match command {
-            Command::Extract => {
+    }
+
+    fn menu_action(&mut self, action: Action) -> Task<Message> {
+        let state = self.menu_state();
+        match action {
+            Action::OpenArchive if self.job.is_none() => return ask_archive(),
+            Action::Close => {
+                if let Some(id) = self.core.main_window_id() {
+                    return window::close(id);
+                }
+            }
+            Action::About => return self.open_about(self.about.clone()),
+            Action::Info if state.ready => self.info = true,
+            Action::Reload if state.open => {
+                if let Some(browser) = self.browser.as_mut() {
+                    return browser.load();
+                }
+            }
+            Action::CodePage(page) if state.ready && state.code_page.is_some() => {
+                if let Some(browser) = self.browser.as_mut() {
+                    browser.recode(page);
+                }
+            }
+            Action::Open if state.ready => {
+                if let Some(node) = self.browser.as_ref().and_then(Browser::selected_node).cloned() {
+                    return self.activate(node);
+                }
+            }
+            Action::Extract if state.ready => {
+                let Some(browser) = &self.browser else {
+                    return Task::none();
+                };
                 // Nothing selected means what the window shows: the whole archive at the top,
                 // the open folder further down.
                 let mut selection = browser.selection();
@@ -469,24 +497,44 @@ impl App {
                     selection,
                     base: browser.folder.clone(),
                 });
-                ask_folder(browser.archive.parent().map(Path::to_path_buf))
+                return ask_folder(browser.archive.parent().map(Path::to_path_buf));
             }
-            Command::Test => {
-                let job = Job::test(browser.archive.clone(), browser.password.clone());
-                self.start_job(job)
-            }
-            Command::Add => ask_files(),
-            Command::Delete => {
-                let selection = browser.selection();
-                if !selection.is_empty() {
-                    self.deleting = Some(selection);
+            Action::Test if state.ready => {
+                if let Some(browser) = &self.browser {
+                    let job = Job::test(browser.archive.clone(), browser.password.clone());
+                    return self.start_job(job);
                 }
-                Task::none()
             }
+            Action::Add if state.editable => return ask_files(),
+            Action::SelectAll if state.ready => {
+                if let Some(browser) = self.browser.as_mut() {
+                    browser.select_all();
+                }
+            }
+            Action::Delete if state.editable && state.selected > 0 => {
+                if let Some(browser) = &self.browser {
+                    self.deleting = Some(browser.selection());
+                }
+            }
+            _ => {}
         }
+        Task::none()
     }
 
-    fn key(&mut self, key: &Key, modifiers: Modifiers) -> Task<Message> {
+    /// A key the window did not take: a command's key, or moving through the folders.
+    fn key(&mut self, key: &Key, physical: Option<&Physical>, modifiers: Modifiers) -> Task<Message> {
+        // Dialogs over the window take their keys themselves.
+        if self.info || self.deleting.is_some() {
+            return Task::none();
+        }
+        let bound = self
+            .key_binds
+            .iter()
+            .find(|(bind, _)| bind.matches(modifiers, key, physical))
+            .map(|(_, action)| *action);
+        if let Some(action) = bound {
+            return self.menu_action(action);
+        }
         let Some(browser) = self.browser.as_mut() else {
             return Task::none();
         };
@@ -494,32 +542,17 @@ impl App {
             return Task::none();
         }
         match key {
-            Key::Named(Named::Backspace) => {
+            Key::Named(Named::Backspace) if modifiers.is_empty() => {
                 browser.up();
             }
-            Key::Named(Named::Delete) => return self.command(Command::Delete),
-            Key::Named(Named::Enter) => {
-                let selected = browser.selection();
-                if let [path] = selected.as_slice()
-                    && let Some(node) = browser.node_at(path).cloned()
-                {
-                    return self.activate(node);
-                }
+            Key::Named(Named::ArrowLeft) if modifiers.alt() => browser.back(),
+            Key::Named(Named::ArrowRight) if modifiers.alt() => browser.forward(),
+            Key::Named(Named::ArrowUp) if modifiers.alt() => {
+                browser.up();
             }
-            Key::Character(c) if modifiers.control() && c.eq_ignore_ascii_case("a") => browser.select_all(),
             _ => {}
         }
         Task::none()
-    }
-
-    fn command_enabled(&self, command: Command) -> bool {
-        let ready = self.browser.as_ref().is_some_and(Browser::is_ready) && self.job.is_none();
-        let editable = ready && self.browser.as_ref().is_some_and(Browser::editable);
-        match command {
-            Command::Extract | Command::Test => ready,
-            Command::Add => editable,
-            Command::Delete => editable && self.browser.as_ref().is_some_and(|b| !b.selection().is_empty()),
-        }
     }
 
     fn empty_view(&self) -> Element<'_, Message> {
@@ -569,6 +602,8 @@ impl cosmic::Application for App {
             modifiers: Modifiers::empty(),
             pending: None,
             deleting: None,
+            info: false,
+            key_binds: menu::key_binds(),
             about: About::default()
                 .name(fl!("app-title"))
                 .icon(widget::icon::from_name(APP_ID))
@@ -615,44 +650,16 @@ impl cosmic::Application for App {
         (app, task)
     }
 
-    /// The commands live on the strip under the title bar: the title bar of the Normal
+    /// The menu bar lives on the strip under the title bar: the title bar of the Normal
     /// variant carries only the title and the window buttons.
     fn header_strip(&self) -> Vec<Element<'_, Self::Message>> {
-        let mut items: Vec<Element<'_, Message>> = Command::ALL
-            .into_iter()
-            .map(|command| {
-                let mut button = widget::button::text(command.label())
-                    .leading_icon(widget::icon::from_name(command.icon()).size(16));
-                if self.command_enabled(command) {
-                    button = button.on_press(Message::Command(command));
-                }
-                button.into()
-            })
-            .collect();
-        items.push(widget::space::horizontal().width(Length::Fill).into());
-        // Only an archive with names that are not UTF-8 has a code page to choose.
-        if let Some(page) = self.browser.as_ref().and_then(Browser::code_page) {
-            let selected = CodePage::ALL.iter().position(|p| *p == page);
-            items.push(widget::text::body(fl!("names-encoding")).into());
-            items.push(widget::dropdown(&PAGES[..], selected, Message::Encoding).into());
-        }
-        items.push(
-            widget::tooltip(
-                widget::icon::from_name("help-about-symbolic")
-                    .apply(widget::button::icon)
-                    .padding(8)
-                    .on_press(Message::About),
-                widget::text::body(fl!("about")),
-                widget::tooltip::Position::Bottom,
-            )
-            .into(),
-        );
-        items
+        vec![menu::bar(&self.core, &self.key_binds, self.menu_state())]
     }
 
     fn update(&mut self, message: Self::Message) -> Task<Self::Message> {
         match message {
-            Message::Command(command) => return self.command(command),
+            Message::Menu(action) => return self.menu_action(action),
+            Message::Surface(action) => return cosmic::task::message(cosmic::Action::Surface(action)),
             Message::Tick => {
                 let due = self
                     .job
@@ -690,6 +697,7 @@ impl cosmic::Application for App {
             }
             Message::OpenArchive => return ask_archive(),
             Message::ArchiveChosen(Some(archive)) => {
+                self.info = false;
                 let mut browser = Browser::new(archive);
                 let load = browser.load();
                 self.browser = Some(browser);
@@ -746,17 +754,37 @@ impl cosmic::Application for App {
                     return self.activate(node);
                 }
             }
+            Message::RowPress(generation, entity) => {
+                if let Some(browser) = self.browser.as_mut() {
+                    browser.press(generation, entity);
+                }
+            }
+            Message::GoBack => {
+                if let Some(browser) = self.browser.as_mut() {
+                    browser.back();
+                }
+            }
+            Message::GoForward => {
+                if let Some(browser) = self.browser.as_mut() {
+                    browser.forward();
+                }
+            }
+            Message::GoUp => {
+                if let Some(browser) = self.browser.as_mut() {
+                    browser.up();
+                }
+            }
+            Message::InfoClose => self.info = false,
             Message::Sort(column) => {
                 if let Some(browser) = self.browser.as_mut() {
                     browser.sort_by(column);
                 }
             }
-            Message::Encoding(index) => {
-                if let (Some(browser), Some(page)) = (self.browser.as_mut(), CodePage::ALL.get(index)) {
-                    browser.recode(*page);
+            Message::Key(id, key, physical, modifiers) => {
+                if self.core.main_window_id() == Some(id) {
+                    return self.key(&key, physical.as_ref(), modifiers);
                 }
             }
-            Message::Key(key, modifiers) => return self.key(&key, modifiers),
             Message::Modifiers(modifiers) => self.modifiers = modifiers,
             Message::Worker(Event::Conflict(path, reply)) => {
                 if let Some(job) = self.job.as_mut() {
@@ -797,6 +825,26 @@ impl cosmic::Application for App {
             Message::FormHideNames(hide) => {
                 if let Some(form) = self.job.as_mut().and_then(Job::form_mut) {
                     form.hide_names = hide;
+                }
+            }
+            Message::FormBrowse => {
+                if let Some(form) = self.job.as_mut().and_then(Job::form_mut) {
+                    return ask_archive_folder(form.folder().to_path_buf());
+                }
+            }
+            Message::FormFolder(folder) => {
+                if let (Some(form), Some(folder)) = (self.job.as_mut().and_then(Job::form_mut), folder) {
+                    form.set_folder(folder);
+                }
+            }
+            Message::FormTest(test) => {
+                if let Some(form) = self.job.as_mut().and_then(Job::form_mut) {
+                    form.test = test;
+                }
+            }
+            Message::FormTrash(trash) => {
+                if let Some(form) = self.job.as_mut().and_then(Job::form_mut) {
+                    form.trash = trash;
                 }
             }
             Message::FormCreate => {
@@ -852,7 +900,6 @@ impl cosmic::Application for App {
                 }
             }
             Message::Close => return self.end_job(),
-            Message::About => return self.open_about(self.about.clone()),
             Message::WindowDrag(id) => return self.core.drag(Some(id)),
             Message::WindowCloseRequest(id) => {
                 if self.progress_window == Some(id) {
@@ -875,8 +922,11 @@ impl cosmic::Application for App {
         Task::none()
     }
 
-    /// The delete question, over the archive window.
+    /// The information about the archive or the delete question, over the archive window.
     fn dialog(&self) -> Option<Element<'_, Self::Message>> {
+        if self.info {
+            return self.browser.as_ref().and_then(Browser::info_view);
+        }
         let names = self.deleting.as_ref()?;
         let body = match names.as_slice() {
             [only] => fl!("delete-one", name = only.rsplit('/').next().unwrap_or(only)),
@@ -894,7 +944,7 @@ impl cosmic::Application for App {
 
     fn view(&self) -> Element<'_, Self::Message> {
         match &self.browser {
-            Some(browser) => browser.view(),
+            Some(browser) => browser.view(&self.key_binds, self.menu_state()),
             None => self.empty_view(),
         }
     }
@@ -920,11 +970,12 @@ impl cosmic::Application for App {
             cosmic::iced::Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
                 Some(Message::Modifiers(modifiers))
             }
-            cosmic::iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
-                if status == event::Status::Ignored =>
-            {
-                Some(Message::Key(key, modifiers))
-            }
+            cosmic::iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                key,
+                physical_key,
+                modifiers,
+                ..
+            }) if status == event::Status::Ignored => Some(Message::Key(id, key, Some(physical_key), modifiers)),
             _ => None,
         })];
         if self
@@ -954,6 +1005,22 @@ fn ask_folder(start: Option<PathBuf>) -> Task<Message> {
             .ok()
             .and_then(|response| response.url().to_file_path().ok());
         Message::FolderChosen(chosen)
+    })
+}
+
+/// The folder chooser for where a new archive goes, starting where the form points now.
+fn ask_archive_folder(start: PathBuf) -> Task<Message> {
+    cosmic::task::future(async move {
+        let chosen = cosmic::dialog::file_chooser::open::Dialog::new()
+            .title(fl!("choose-archive-folder"))
+            .accept_label(fl!("choose"))
+            .modal(false)
+            .directory(start)
+            .open_folder()
+            .await
+            .ok()
+            .and_then(|response| response.url().to_file_path().ok());
+        Message::FormFolder(chosen)
     })
 }
 

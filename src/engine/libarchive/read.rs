@@ -181,6 +181,30 @@ impl Reader {
         }
     }
 
+    /// The format and the compressor around it as libarchive names them: `ZIP 2.0
+    /// (deflation)`, `GNU tar format, gzip`, or the compressor alone for a lone compressed file.
+    pub fn describe(&self) -> String {
+        // SAFETY: valid handle; the strings belong to the handle and are copied at once;
+        // filter 0 is the one nearest the reader.
+        let (format, filter) = unsafe {
+            let format = bytes(ffi::archive_format_name(self.archive));
+            let filter = if ffi::archive_filter_code(self.archive, 0) == ffi::ARCHIVE_FILTER_NONE {
+                None
+            } else {
+                bytes(ffi::archive_filter_name(self.archive, 0))
+            };
+            (format, filter)
+        };
+        let text = |raw: Vec<u8>| String::from_utf8_lossy(&raw).into_owned();
+        match (format.map(text), filter.map(text)) {
+            (_, Some(filter)) if self.is_bare() => filter,
+            (Some(format), Some(filter)) => format!("{format}, {filter}"),
+            (Some(format), None) => format,
+            (None, Some(filter)) => filter,
+            (None, None) => String::new(),
+        }
+    }
+
     /// A lone compressed file read through the raw format: one entry, no stored name.
     pub fn is_bare(&self) -> bool {
         // SAFETY: valid handle.

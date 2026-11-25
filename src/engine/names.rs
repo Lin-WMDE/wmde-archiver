@@ -11,7 +11,7 @@
 use encoding_rs::{Encoding, IBM866, WINDOWS_1251};
 
 /// How names that are not UTF-8 are read.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub enum CodePage {
     /// The OEM page of Cyrillic Windows, used by Explorer's own zip folders.
     #[default]

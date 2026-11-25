@@ -2,12 +2,50 @@ app-title = Архіватор
 window-title = { $archive } - Архіватор
 no-archive = Архів не відкрито
 
-## Команди на смузі під заголовком
+## Меню
 
+menu-file = Файл
+menu-commands = Команди
+menu-view = Вигляд
+menu-help = Довідка
+menu-open-archive = Відкрити архів...
+menu-info = Інформація
+menu-add = Додати файли...
+menu-extract = Розпакувати до...
 add = Додати
-extract = Розпакувати
 test = Перевірити
 delete = Видалити
+reload = Оновити
+
+## Рядок адреси і рядок стану, як у Файлах
+
+go-back = Назад
+go-forward = Уперед
+go-up = На рівень вище
+status-items =
+    { $items } { $items ->
+        [one] елемент
+        [few] елементи
+        [many] елементів
+       *[other] елемента
+    }
+status-selected = { $selected } вибрано
+
+## Інформація про архів
+
+info-title = Інформація про архів
+info-file = Файл
+info-archive-size = Розмір архіву
+info-files = Файлів
+info-folders = Тек
+info-unpacked = Розпакований розмір
+info-ratio = Стиснення
+info-ratio-value = {$percent}% від початкового розміру
+info-encryption = Шифрування
+info-encryption-none = Немає
+info-encryption-data = Вміст файлів
+info-encryption-names = Вміст і назви файлів
+info-names = Кодування назв
 
 ## Вікно перебігу
 
@@ -45,6 +83,11 @@ error-no-space = на диску бракує місця
 create-title = Створити архів
 create = Створити
 create-in = У {$folder}
+browse = Огляд...
+choose-archive-folder = Куди покласти архів
+choose = Вибрати
+test-after = Перевірити після пакування
+trash-after = Видалити після пакування
 archive = Архів
 name = Назва
 format = Формат
@@ -62,6 +105,8 @@ name-taken = «{$name}» тут уже існує
 packing-title = Пакування
 packing = Пакування «{$archive}»
 pack-failed = Архів не створено
+pack-test-failed = Архів створено, але перевірка знайшла помилки
+pack-trash-failed = Архів створено, але файли не перенесено до кошика
 
 ## Вікно архіву
 
@@ -70,7 +115,8 @@ open = Відкрити
 loading = Читання архіву…
 open-failed = Архів не вдалося відкрити: {$reason}
 names-encoding = Назви файлів у
-column-name = Імʼя
+column-name = Назва
+column-type = Тип
 column-size = Розмір
 column-packed = Стиснуто
 column-modified = Змінено

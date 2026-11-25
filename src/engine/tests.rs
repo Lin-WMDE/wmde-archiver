@@ -450,6 +450,97 @@ fn every_format_packs_and_comes_back() {
     }
 }
 
+/// The request `pack` above builds, for the steps that follow packing.
+fn zip_request(sources: &[PathBuf], target: &Path) -> create::Request {
+    create::Request {
+        sources: sources.to_vec(),
+        target: target.to_path_buf(),
+        format: Format::Zip,
+        level: Level::Normal,
+        password: None,
+        hide_names: false,
+    }
+}
+
+#[test]
+fn a_failed_test_keeps_the_packed_files() {
+    let temp = Temp::new("aftertest");
+    let sources = source_tree(&temp);
+    let target = temp.join("kept.zip");
+    let trashed = std::cell::Cell::new(false);
+    let after = create::After { test: true, trash: true };
+    let result = create::pack_with(
+        &zip_request(&sources, &target),
+        after,
+        &Control::default(),
+        |_, _, _| Err(Error::Corrupt("made up".into())),
+        |_| {
+            trashed.set(true);
+            Ok(())
+        },
+    );
+    assert!(matches!(result, Err((create::Step::Test, Error::Corrupt(_)))));
+    assert!(!trashed.get());
+    assert!(target.exists(), "the archive stays for a look");
+    assert!(sources.iter().all(|source| source.exists()));
+}
+
+#[test]
+fn a_failed_pack_neither_tests_nor_trashes() {
+    let temp = Temp::new("afterfail");
+    let sources = source_tree(&temp);
+    let target = temp.join("taken.zip");
+    fs::write(&target, b"in the way").unwrap();
+    let (tested, trashed) = (std::cell::Cell::new(false), std::cell::Cell::new(false));
+    let result = create::pack_with(
+        &zip_request(&sources, &target),
+        create::After { test: true, trash: true },
+        &Control::default(),
+        |_, _, _| {
+            tested.set(true);
+            Ok(())
+        },
+        |_| {
+            trashed.set(true);
+            Ok(())
+        },
+    );
+    assert!(matches!(result, Err((create::Step::Create, _))));
+    assert!(!tested.get() && !trashed.get());
+}
+
+#[test]
+fn a_tested_archive_hands_its_sources_to_the_trash() {
+    let temp = Temp::new("aftertrash");
+    let sources = source_tree(&temp);
+    let target = temp.join("done.zip");
+    let mut handed = Vec::new();
+    create::pack_with(
+        &zip_request(&sources, &target),
+        create::After { test: true, trash: true },
+        &Control::default(),
+        extract::test,
+        |sources| {
+            handed = sources.to_vec();
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(handed, sources);
+
+    // Neither step asked for: the archive alone.
+    let plain = temp.join("plain.zip");
+    create::pack_with(
+        &zip_request(&sources, &plain),
+        create::After::default(),
+        &Control::default(),
+        |_, _, _| panic!("not asked to test"),
+        |_| panic!("not asked to trash"),
+    )
+    .unwrap();
+    assert!(plain.exists());
+}
+
 #[test]
 fn the_level_is_honoured() {
     let temp = Temp::new("levels");

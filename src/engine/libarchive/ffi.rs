@@ -89,6 +89,8 @@ unsafe extern "C" {
     pub fn archive_errno(a: *mut archive) -> c_int;
     pub fn archive_error_string(a: *mut archive) -> *const c_char;
     pub fn archive_format(a: *mut archive) -> c_int;
+    pub fn archive_format_name(a: *mut archive) -> *const c_char;
+    pub fn archive_filter_name(a: *mut archive, n: c_int) -> *const c_char;
 
     pub fn archive_entry_new() -> *mut archive_entry;
     pub fn archive_entry_free(entry: *mut archive_entry);

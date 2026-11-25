@@ -64,6 +64,8 @@ pub struct Listing {
     pub backslashes: bool,
     /// Whether files can be added to and deleted from it on this system.
     pub editable: bool,
+    /// The format as the reader names it, for the information dialog.
+    pub format: String,
 }
 
 impl Listing {

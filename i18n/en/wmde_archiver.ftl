@@ -2,12 +2,48 @@ app-title = Archiver
 window-title = { $archive } - Archiver
 no-archive = No archive is open
 
-## Commands on the strip under the title bar
+## The menus
 
+menu-file = File
+menu-commands = Commands
+menu-view = View
+menu-help = Help
+menu-open-archive = Open archive...
+menu-info = Information
+menu-add = Add files...
+menu-extract = Unpack to...
 add = Add
-extract = Extract
 test = Test
 delete = Delete
+reload = Reload
+
+## The address row and the status bar, as in Files
+
+go-back = Back
+go-forward = Forward
+go-up = Up
+status-items =
+    { $items } { $items ->
+        [one] item
+       *[other] items
+    }
+status-selected = { $selected } selected
+
+## About the archive
+
+info-title = Archive information
+info-file = File
+info-archive-size = Archive size
+info-files = Files
+info-folders = Folders
+info-unpacked = Unpacked size
+info-ratio = Compression
+info-ratio-value = {$percent}% of the original size
+info-encryption = Encryption
+info-encryption-none = None
+info-encryption-data = File contents
+info-encryption-names = Contents and names
+info-names = Name encoding
 
 ## The progress window
 
@@ -44,6 +80,11 @@ error-no-space = not enough space on the disk
 create-title = Create archive
 create = Create
 create-in = In {$folder}
+browse = Browse...
+choose-archive-folder = Where to put the archive
+choose = Choose
+test-after = Test after packing
+trash-after = Delete after packing
 archive = Archive
 name = Name
 format = Format
@@ -61,6 +102,8 @@ name-taken = "{$name}" already exists here
 packing-title = Packing
 packing = Packing "{$archive}"
 pack-failed = The archive was not created
+pack-test-failed = The archive was created, but its test found errors
+pack-trash-failed = The archive was created, but the files were not moved to the trash
 
 ## The archive window
 
@@ -70,6 +113,7 @@ loading = Reading the archive...
 open-failed = The archive cannot be opened: {$reason}
 names-encoding = File names in
 column-name = Name
+column-type = Type
 column-size = Size
 column-packed = Packed
 column-modified = Modified

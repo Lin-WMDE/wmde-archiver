@@ -9,20 +9,23 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::SystemTime;
 
-use cosmic::iced::alignment::Horizontal;
+use cosmic::iced::alignment::{Horizontal, Vertical};
 use cosmic::iced::clipboard::mime::AllowedMimeTypes;
-use cosmic::iced::{Alignment, Length};
+use cosmic::iced::{Alignment, Border, Length};
 use cosmic::prelude::*;
 use cosmic::widget::icon::IconFallback;
+use cosmic::widget::menu::KeyBind;
 use cosmic::widget::table::{self, Entity, ItemCategory, ItemInterface};
 use cosmic::widget::{self, Icon};
+use gio::prelude::*;
 
 use crate::app::Message;
 use crate::engine::{self, CodePage, Entry, Error, Kind, Listing};
 use crate::fl;
+use crate::menu::{self, Action};
 
 /// One item of a folder.
 #[derive(Clone, Debug)]
@@ -130,55 +133,62 @@ impl Tree {
     pub fn has_folder(&self, folder: &str) -> bool {
         self.children.contains_key(folder)
     }
+
+    /// Files, folders and the unpacked size of the files, over the whole archive.
+    pub fn counts(&self) -> (usize, usize, u64) {
+        let (files, size) = self
+            .children
+            .values()
+            .flatten()
+            .filter(|node| !node.folder)
+            .fold((0, 0), |(files, size), node| (files + 1, size + node.size.unwrap_or(0)));
+        // Every folder has a list of its own, and so has the top, which is not a folder.
+        (files, self.children.len() - 1, size)
+    }
 }
 
-/// The columns of the list.
+/// The columns of the list, the file manager's with the type added.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub enum Column {
     #[default]
     Name,
+    Type,
+    Modified,
     Size,
     Packed,
-    Modified,
-    Locked,
 }
 
 impl Column {
-    pub const ALL: [Self; 5] = [Self::Name, Self::Size, Self::Packed, Self::Modified, Self::Locked];
+    pub const ALL: [Self; 5] = [Self::Name, Self::Type, Self::Modified, Self::Size, Self::Packed];
 }
 
 impl std::fmt::Display for Column {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let text = match self {
             Self::Name => fl!("column-name"),
+            Self::Type => fl!("column-type"),
             Self::Size => fl!("column-size"),
             Self::Packed => fl!("column-packed"),
             Self::Modified => fl!("column-modified"),
-            Self::Locked => String::new(),
         };
         f.write_str(&text)
     }
 }
 
 impl ItemCategory for Column {
-    /// Wide enough for the longest value each column prints; the rest goes to the name.
+    /// The file manager's widths for the columns it has; the rest goes to the name.
     fn width(&self) -> Length {
         match self {
             Self::Name => Length::Fill,
-            // "1023,9 МБ" and its heading.
-            Self::Size | Self::Packed => Length::Fixed(96.0),
-            // "25.11.2026 14:05".
-            Self::Modified => Length::Fixed(128.0),
-            // One 16 px lock.
-            Self::Locked => Length::Fixed(32.0),
+            Self::Type => Length::Fixed(180.0),
+            Self::Modified => Length::Fixed(200.0),
+            Self::Size | Self::Packed => Length::Fixed(100.0),
         }
     }
 
+    /// Every column reads from the left, numbers too, as in the file manager.
     fn align(&self) -> Horizontal {
-        match self {
-            Self::Name | Self::Locked => Horizontal::Left,
-            _ => Horizontal::Right,
-        }
+        Horizontal::Left
     }
 }
 
@@ -187,6 +197,8 @@ impl ItemCategory for Column {
 #[derive(Clone)]
 pub struct Row {
     pub node: Node,
+    name: String,
+    kind: String,
     size: String,
     packed: String,
     modified: String,
@@ -195,12 +207,19 @@ pub struct Row {
 
 impl Row {
     fn new(node: Node) -> Self {
-        let icon = node_icon(&node);
+        let kind = kind_of(&node);
         Row {
+            // An encrypted file is marked as WinRAR marks it.
+            name: if node.encrypted {
+                format!("{}*", node.name)
+            } else {
+                node.name.clone()
+            },
             size: node.size.map(cosmic::units::size).unwrap_or_default(),
             packed: node.packed.map(cosmic::units::size).unwrap_or_default(),
             modified: node.modified.map(local_time).unwrap_or_default(),
-            icon,
+            icon: kind.icon(),
+            kind: kind.description,
             node,
         }
     }
@@ -208,56 +227,97 @@ impl Row {
 
 impl ItemInterface<Column> for Row {
     fn get_icon(&self, category: Column) -> Option<Icon> {
-        match category {
-            Column::Name => Some(self.icon.clone()),
-            Column::Locked if self.node.encrypted => Some(
-                widget::icon::from_name("changes-prevent-symbolic").size(16).icon(),
-            ),
-            _ => None,
-        }
+        (category == Column::Name).then(|| self.icon.clone())
     }
 
     fn get_text(&self, category: Column) -> Cow<'static, str> {
         match category {
-            Column::Name => self.node.name.clone().into(),
+            Column::Name => self.name.clone().into(),
+            Column::Type => self.kind.clone().into(),
             Column::Size => self.size.clone().into(),
             Column::Packed => self.packed.clone().into(),
             Column::Modified => self.modified.clone().into(),
-            Column::Locked => Cow::Borrowed(""),
         }
     }
 
     /// Never called: the order is built when the folder is shown, folders always first.
     fn compare(&self, other: &Self, category: Column) -> std::cmp::Ordering {
-        compare(&self.node, &other.node, category)
+        compare(self, other, category)
     }
 }
 
-fn compare(a: &Node, b: &Node, category: Column) -> std::cmp::Ordering {
-    let by_name = || a.name.to_lowercase().cmp(&b.name.to_lowercase());
+fn compare(a: &Row, b: &Row, category: Column) -> std::cmp::Ordering {
+    let by_name = || a.node.name.to_lowercase().cmp(&b.node.name.to_lowercase());
     match category {
-        Column::Name | Column::Locked => by_name(),
-        Column::Size => a.size.cmp(&b.size).then_with(by_name),
-        Column::Packed => a.packed.cmp(&b.packed).then_with(by_name),
-        Column::Modified => a.modified.cmp(&b.modified).then_with(by_name),
+        Column::Name => by_name(),
+        Column::Type => a.kind.to_lowercase().cmp(&b.kind.to_lowercase()).then_with(by_name),
+        Column::Size => a.node.size.cmp(&b.node.size).then_with(by_name),
+        Column::Packed => a.node.packed.cmp(&b.node.packed).then_with(by_name),
+        Column::Modified => a.node.modified.cmp(&b.node.modified).then_with(by_name),
     }
 }
 
-/// The icon of a file by its name, falling back to the generic icon of its kind.
-fn node_icon(node: &Node) -> Icon {
-    if node.folder {
-        return widget::icon::from_name("folder").size(16).icon();
+/// What a file is by its name, as the file manager tells it: the icon names of its type and
+/// what the type is called, in the language of the environment.
+#[derive(Clone)]
+struct FileKind {
+    icons: Vec<String>,
+    description: String,
+}
+
+impl FileKind {
+    /// The icon at the list's 32 px, scalable first as in the file manager.
+    fn icon(&self) -> Icon {
+        let mut names = self.icons.iter();
+        let first = names.next().map_or("text-x-generic", String::as_str);
+        let mut fallback: Vec<Cow<'static, str>> = names.map(|name| Cow::Owned(name.clone())).collect();
+        fallback.push(Cow::Borrowed("text-x-generic"));
+        widget::icon::from_name(first.to_owned())
+            .prefer_svg(true)
+            .size(32)
+            .fallback(Some(IconFallback::Names(fallback)))
+            .icon()
     }
-    let mime = mime_guess::from_path(&node.name).first_or_octet_stream();
-    let exact = format!("{}-{}", mime.type_(), mime.subtype());
-    let generic = format!("{}-x-generic", mime.type_());
-    widget::icon::from_name(exact)
-        .size(16)
-        .fallback(Some(IconFallback::Names(vec![
-            generic.into(),
-            "text-x-generic".into(),
-        ])))
-        .icon()
+}
+
+/// The type is guessed from the name alone - the data is inside the archive - and the answer
+/// is kept per type: a folder of a thousand photos asks GIO once.
+fn kind_of(node: &Node) -> FileKind {
+    static KINDS: LazyLock<Mutex<HashMap<String, FileKind>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+    let content_type = if node.folder {
+        "inode/directory".to_owned()
+    } else {
+        gio::content_type_guess(Some(node.name.as_str()), None::<&[u8]>).0.to_string()
+    };
+    let mut kinds = KINDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    kinds
+        .entry(content_type)
+        .or_insert_with_key(|content_type| {
+            let icons = if node.folder {
+                vec!["folder".to_owned()]
+            } else {
+                gio::content_type_get_icon(content_type)
+                    .downcast::<gio::ThemedIcon>()
+                    .map(|icon| icon.names().iter().map(ToString::to_string).collect())
+                    .unwrap_or_default()
+            };
+            FileKind {
+                icons,
+                description: describe(content_type),
+            }
+        })
+        .clone()
+}
+
+/// The comments of shared-mime-info are lower case in Ukrainian, so the first letter is
+/// raised, as the file manager does. The type itself stands in when GIO has nothing to say.
+fn describe(content_type: &str) -> String {
+    let description = gio::content_type_get_description(content_type);
+    let mut chars = description.trim().chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => content_type.to_owned(),
+    }
 }
 
 /// `25.11.2026 14:05` in the local time zone.
@@ -314,6 +374,29 @@ pub struct Browser {
     /// The listing itself needed the password: a 7z with encrypted names, which a change
     /// has to keep encrypted.
     pub hides_names: bool,
+    /// The folders shown so far, for Back and Forward; `at` is the one shown now.
+    history: Vec<String>,
+    at: usize,
+}
+
+/// What the information dialog tells about the archive.
+#[derive(Debug)]
+pub struct Info {
+    pub format: String,
+    pub archive_size: Option<u64>,
+    pub files: usize,
+    pub folders: usize,
+    pub unpacked: u64,
+    pub encryption: Encryption,
+    /// The code page of names that are not UTF-8; `None` when they all are.
+    pub code_page: Option<CodePage>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Encryption {
+    None,
+    Data,
+    DataAndNames,
 }
 
 impl Browser {
@@ -331,6 +414,8 @@ impl Browser {
             sort: (Column::Name, true),
             anchor: None,
             hides_names: false,
+            history: vec![String::new()],
+            at: 0,
         }
     }
 
@@ -364,9 +449,7 @@ impl Browser {
                     .collect();
                 self.tree = Tree::build(&listing.entries);
                 self.listing = Some(listing.clone());
-                if !self.tree.has_folder(&self.folder) {
-                    self.folder.clear();
-                }
+                self.settle();
                 self.state = State::Ready;
                 self.rebuild();
             }
@@ -384,6 +467,16 @@ impl Browser {
                 }
             }
             Err(error) => self.state = State::Failed(crate::progress::describe(error)),
+        }
+    }
+
+    /// After the tree changed: a folder that is gone takes the window back to the top and
+    /// starts the history over.
+    fn settle(&mut self) {
+        if !self.tree.has_folder(&self.folder) {
+            self.folder.clear();
+            self.history = vec![String::new()];
+            self.at = 0;
         }
     }
 
@@ -408,19 +501,26 @@ impl Browser {
         if let Some(listing) = self.listing.as_mut() {
             listing.recode(page);
             self.tree = Tree::build(&listing.entries);
-            if !self.tree.has_folder(&self.folder) {
-                self.folder.clear();
-            }
+            self.settle();
             self.rebuild();
         }
     }
 
+    /// Opens a folder of the archive, as a new step of the history.
     pub fn open_folder(&mut self, folder: String) {
-        if self.tree.has_folder(&folder) {
-            self.folder = folder;
-            self.anchor = None;
-            self.rebuild();
+        if folder == self.folder || !self.tree.has_folder(&folder) {
+            return;
         }
+        self.history.truncate(self.at + 1);
+        self.history.push(folder.clone());
+        self.at = self.history.len() - 1;
+        self.show(folder);
+    }
+
+    fn show(&mut self, folder: String) {
+        self.folder = folder;
+        self.anchor = None;
+        self.rebuild();
     }
 
     /// One level up; `false` at the top.
@@ -433,28 +533,52 @@ impl Browser {
         true
     }
 
+    /// The nearest earlier step of the history whose folder is still there.
+    fn earlier(&self) -> Option<usize> {
+        (0..self.at).rev().find(|&at| self.tree.has_folder(&self.history[at]))
+    }
+
+    /// The nearest later step of the history whose folder is still there.
+    fn later(&self) -> Option<usize> {
+        (self.at + 1..self.history.len()).find(|&at| self.tree.has_folder(&self.history[at]))
+    }
+
+    pub fn back(&mut self) {
+        if let Some(at) = self.earlier() {
+            self.at = at;
+            self.show(self.history[at].clone());
+        }
+    }
+
+    pub fn forward(&mut self) {
+        if let Some(at) = self.later() {
+            self.at = at;
+            self.show(self.history[at].clone());
+        }
+    }
+
     pub fn sort_by(&mut self, column: Column) {
         self.sort = if self.sort.0 == column {
             (column, !self.sort.1)
         } else {
             // Numbers and times read largest first, names from A.
-            (column, matches!(column, Column::Name | Column::Locked))
+            (column, matches!(column, Column::Name | Column::Type))
         };
         self.rebuild();
     }
 
     fn rebuild(&mut self) {
-        let mut nodes = self.tree.children(&self.folder).to_vec();
+        let mut rows: Vec<Row> = self.tree.children(&self.folder).iter().cloned().map(Row::new).collect();
         let (column, ascending) = self.sort;
-        nodes.sort_by(|a, b| {
-            b.folder.cmp(&a.folder).then_with(|| {
+        rows.sort_by(|a, b| {
+            b.node.folder.cmp(&a.node.folder).then_with(|| {
                 let order = compare(a, b, column);
                 if ascending { order } else { order.reverse() }
             })
         });
         let mut model = table::Model::new(self.columns.clone());
-        for node in nodes {
-            let _ = model.insert(Row::new(node));
+        for row in rows {
+            let _ = model.insert(row);
         }
         model.set_sort(Some((column, ascending)));
         self.table = model;
@@ -492,6 +616,17 @@ impl Browser {
         self.anchor = Some(entity);
     }
 
+    /// A right click: the row becomes the selection unless it is already part of it, so the
+    /// context menu acts on what it was opened over.
+    pub fn press(&mut self, generation: u64, entity: Entity) {
+        if generation != self.generation || !self.table.contains_item(entity) || self.table.is_active(entity) {
+            return;
+        }
+        self.clear_selection();
+        self.table.activate(entity);
+        self.anchor = Some(entity);
+    }
+
     pub fn select_all(&mut self) {
         self.clear_selection();
         let rows: Vec<Entity> = self.table.iter().collect();
@@ -515,32 +650,69 @@ impl Browser {
             .map(|row| &row.node)
     }
 
-    /// The node of the row with this path in the folder shown.
-    pub fn node_at(&self, path: &str) -> Option<&Node> {
-        self.table
-            .iter()
-            .filter_map(|row| self.table.item(row))
-            .map(|row| &row.node)
-            .find(|node| node.path == path)
-    }
-
-    /// The paths inside the archive of the selected rows; empty when nothing is selected.
-    pub fn selection(&self) -> Vec<String> {
+    /// The selected rows.
+    fn selected(&self) -> impl Iterator<Item = &Row> {
         self.table
             .iter()
             .filter(|row| self.table.is_active(*row))
             .filter_map(|row| self.table.item(row))
-            .map(|row| row.node.path.clone())
-            .collect()
+    }
+
+    /// The node of the one selected row, if exactly one is.
+    pub fn selected_node(&self) -> Option<&Node> {
+        let mut selected = self.selected();
+        match (selected.next(), selected.next()) {
+            (Some(row), None) => Some(&row.node),
+            _ => None,
+        }
+    }
+
+    /// The paths inside the archive of the selected rows; empty when nothing is selected.
+    pub fn selection(&self) -> Vec<String> {
+        self.selected().map(|row| row.node.path.clone()).collect()
+    }
+
+    pub fn selected_count(&self) -> usize {
+        self.selected().count()
     }
 
     pub fn is_ready(&self) -> bool {
         matches!(self.state, State::Ready)
     }
 
-    pub fn view(&self) -> Element<'_, Message> {
+    pub fn can_back(&self) -> bool {
+        self.is_ready() && self.earlier().is_some()
+    }
+
+    pub fn can_forward(&self) -> bool {
+        self.is_ready() && self.later().is_some()
+    }
+
+    /// What the information dialog shows; `None` before the archive is listed.
+    pub fn info(&self) -> Option<Info> {
+        let listing = self.listing.as_ref()?;
+        let (files, folders, unpacked) = self.tree.counts();
+        let encryption = if self.hides_names {
+            Encryption::DataAndNames
+        } else if self.any_encrypted() {
+            Encryption::Data
+        } else {
+            Encryption::None
+        };
+        Some(Info {
+            format: listing.format.clone(),
+            archive_size: std::fs::metadata(&self.archive).ok().map(|meta| meta.len()),
+            files,
+            folders,
+            unpacked,
+            encryption,
+            code_page: listing.code_page,
+        })
+    }
+
+    pub fn view(&self, key_binds: &HashMap<KeyBind, Action>, state: menu::State) -> Element<'_, Message> {
         let spacing = cosmic::theme::spacing();
-        match &self.state {
+        let body: Element<'_, Message> = match &self.state {
             State::Loading => centered(fl!("loading")),
             State::Failed(text) => centered(fl!("open-failed", reason = text.as_str())),
             State::Locked { input, wrong } => {
@@ -569,60 +741,208 @@ impl Browser {
             }
             State::Ready => {
                 let generation = self.generation;
+                let binds = key_binds.clone();
                 let list = widget::table(&self.table)
+                    .icon_size(32)
+                    .header_height(28.0)
                     .on_item_left_click(move |entity| Message::RowClick(generation, entity))
                     .on_item_double_click(move |entity| Message::RowOpen(generation, entity))
+                    .on_item_right_click(move |entity| Message::RowPress(generation, entity))
+                    .item_context(move |_| Some(menu::context(&binds, state)))
                     .on_category_left_click(Message::Sort)
                     // Without a spacing the scrollbar is drawn over the last column.
                     .apply(widget::scrollable)
                     .spacing(spacing.space_xxxs)
                     .width(Length::Fill)
-                    .height(Length::Fill);
-                let content = widget::column::with_capacity(2)
-                    .spacing(spacing.space_xxs)
-                    .padding(cosmic::iced::Padding {
-                        top: 0.0,
-                        right: f32::from(spacing.space_xxs),
-                        bottom: f32::from(spacing.space_xxs),
-                        left: f32::from(spacing.space_xxs),
-                    })
-                    .push(self.crumbs())
-                    .push(list);
+                    .height(Length::Fill)
+                    .apply(widget::container)
+                    .padding([0, spacing.space_xxs]);
                 // Files dropped anywhere on the list go into the folder it shows.
-                widget::dnd_destination::dnd_destination_for_data::<Dropped, Message>(content, |dropped, _| {
+                widget::dnd_destination::dnd_destination_for_data::<Dropped, Message>(list, |dropped, _| {
                     Message::Dropped(dropped.map(|dropped| dropped.0).unwrap_or_default())
                 })
                 .into()
             }
+        };
+        let mut column = widget::column::with_capacity(3).push(self.address_row()).push(body);
+        if self.is_ready() {
+            column = column.push(self.status_bar());
         }
+        column.into()
     }
 
-    /// The path inside the archive: the archive itself, then a button per folder.
-    fn crumbs(&self) -> Element<'_, Message> {
-        let spacing = cosmic::theme::spacing();
-        let crumb = |label: String, folder: String| -> Element<'static, Message> {
-            widget::button::custom(widget::text::body(label))
-                .padding(spacing.space_xxxs)
-                .class(cosmic::theme::Button::Link)
-                .on_press(Message::OpenFolder(folder))
-                .into()
+    /// The address row of the file manager: Back, Forward and Up, then a framed field with
+    /// the path inside the archive and the button that reads the archive again.
+    fn address_row(&self) -> Element<'_, Message> {
+        let cosmic::cosmic_theme::Spacing {
+            space_xxxs,
+            space_xxs,
+            space_s,
+            ..
+        } = cosmic::theme::spacing();
+        let ready = self.is_ready();
+        let nav = |icon: &'static str, tip: String, message: Option<Message>| -> Element<'static, Message> {
+            widget::tooltip(
+                widget::button::custom(widget::icon::from_name(icon).size(16))
+                    .padding(space_xxs)
+                    .class(cosmic::theme::Button::Icon)
+                    .on_press_maybe(message),
+                widget::text::body(tip),
+                widget::tooltip::Position::Bottom,
+            )
+            .into()
         };
-        let separator = || -> Element<'static, Message> {
-            widget::icon::from_name("go-next-symbolic").size(16).icon().into()
-        };
-        let mut row = widget::row::with_capacity(8)
-            .spacing(spacing.space_xxxs)
+
+        let mut field = widget::row::with_capacity(16)
             .align_y(Alignment::Center)
-            .push(crumb(self.archive_name(), String::new()));
+            .push(widget::icon::from_name("package-x-generic-symbolic").size(16).icon())
+            .push(widget::space::horizontal().width(Length::Fixed(space_xxs.into())));
+        let mut crumbs = vec![(self.archive_name(), String::new())];
         let mut path = String::new();
         for part in self.folder.split('/').filter(|part| !part.is_empty()) {
             if !path.is_empty() {
                 path.push('/');
             }
             path.push_str(part);
-            row = row.push(separator()).push(crumb(part.to_owned(), path.clone()));
+            crumbs.push((part.to_owned(), path.clone()));
         }
-        row.into()
+        let last = crumbs.len() - 1;
+        for (index, (label, folder)) in crumbs.into_iter().enumerate() {
+            if index > 0 {
+                field = field.push(widget::icon::from_name("go-next-symbolic").size(16).icon());
+            }
+            // The folder shown is the heading of the path, as in the file manager.
+            let text = if index == last {
+                widget::text::heading(label)
+            } else {
+                widget::text::body(label)
+            };
+            field = field.push(
+                widget::button::custom(text)
+                    .padding(space_xxxs)
+                    .class(cosmic::theme::Button::Link)
+                    .on_press_maybe(ready.then_some(Message::OpenFolder(folder))),
+            );
+        }
+        field = field.push(widget::space::horizontal().width(Length::Fill)).push(widget::tooltip(
+            widget::button::custom(widget::icon::from_name("view-refresh-symbolic").size(16))
+                .padding(space_xxxs)
+                .class(cosmic::theme::Button::Icon)
+                .on_press_maybe((!matches!(self.state, State::Loading)).then_some(Message::Menu(Action::Reload))),
+            widget::text::body(fl!("reload")),
+            widget::tooltip::Position::Bottom,
+        ));
+        let field = widget::container(field)
+            .class(cosmic::theme::Container::custom(|theme| widget::container::Style {
+                background: Some(cosmic::iced::Color::from(theme.cosmic().background(false).base).into()),
+                border: Border {
+                    color: cosmic::iced::Color::from(theme.cosmic().background(false).divider),
+                    width: 1.0,
+                    radius: [2.0; 4].into(),
+                },
+                // A one pixel frame drawn between pixels smears over two rows.
+                snap: true,
+                ..Default::default()
+            }))
+            .padding([0, space_xxs])
+            .height(Length::Fixed(32.0))
+            .align_y(Vertical::Center)
+            .width(Length::Fill);
+
+        widget::row::with_capacity(5)
+            .align_y(Alignment::Center)
+            .width(Length::Fill)
+            .padding([space_xxxs, space_xxxs])
+            .push(nav("go-previous-symbolic", fl!("go-back"), self.can_back().then_some(Message::GoBack)))
+            .push(nav("go-next-symbolic", fl!("go-forward"), self.can_forward().then_some(Message::GoForward)))
+            .push(nav(
+                "go-up-symbolic",
+                fl!("go-up"),
+                (ready && !self.folder.is_empty()).then_some(Message::GoUp),
+            ))
+            .push(widget::space::horizontal().width(Length::Fixed(space_s.into())))
+            .push(field)
+            .into()
+    }
+
+    /// The information dialog: what the archive is and what it holds.
+    pub fn info_view(&self) -> Option<Element<'_, Message>> {
+        let info = self.info()?;
+        let spacing = cosmic::theme::spacing();
+        let ratio = info.archive_size.filter(|_| info.unpacked > 0).map(|size| {
+            // reason: a percentage of two sizes, rounded; u128 keeps the product in range.
+            #[allow(clippy::cast_possible_truncation)]
+            let percent = ((u128::from(size) * 100 + u128::from(info.unpacked) / 2) / u128::from(info.unpacked)) as u64;
+            fl!("info-ratio-value", percent = percent)
+        });
+        let lines = [
+            (fl!("info-file"), Some(self.archive_name())),
+            (fl!("format"), Some(info.format)),
+            (fl!("info-archive-size"), info.archive_size.map(cosmic::units::size)),
+            (fl!("info-files"), Some(info.files.to_string())),
+            (fl!("info-folders"), Some(info.folders.to_string())),
+            (fl!("info-unpacked"), Some(cosmic::units::size(info.unpacked))),
+            (fl!("info-ratio"), ratio),
+            (
+                fl!("info-encryption"),
+                Some(match info.encryption {
+                    Encryption::None => fl!("info-encryption-none"),
+                    Encryption::Data => fl!("info-encryption-data"),
+                    Encryption::DataAndNames => fl!("info-encryption-names"),
+                }),
+            ),
+            (
+                fl!("info-names"),
+                Some(match info.code_page {
+                    None => "UTF-8".to_owned(),
+                    Some(page) => menu::page_label(page),
+                }),
+            ),
+        ];
+        let mut grid = widget::column::with_capacity(lines.len()).spacing(spacing.space_xxs);
+        for (label, value) in lines {
+            let Some(value) = value.filter(|value| !value.is_empty()) else {
+                continue;
+            };
+            grid = grid.push(
+                widget::row::with_children([
+                    widget::text::body(label).width(Length::Fixed(180.0)).into(),
+                    widget::text::body(value).width(Length::Fill).into(),
+                ])
+                .spacing(spacing.space_xs),
+            );
+        }
+        Some(
+            widget::dialog()
+                .title(fl!("info-title"))
+                .control(grid)
+                .primary_action(widget::button::standard(fl!("close")).on_press(Message::InfoClose))
+                .into(),
+        )
+    }
+
+    /// The status bar of the file manager: how many items the folder holds and their size,
+    /// or how many are selected and theirs.
+    fn status_bar(&self) -> Element<'_, Message> {
+        let cosmic::cosmic_theme::Spacing { space_xxxs, space_s, .. } = cosmic::theme::spacing();
+        let (count, size) = self
+            .selected()
+            .fold((0usize, 0u64), |(count, size), row| (count + 1, size + row.node.size.unwrap_or(0)));
+        let text = if count > 0 {
+            format!("{}  |  {}", fl!("status-selected", selected = count), cosmic::units::size(size))
+        } else {
+            let nodes = self.tree.children(&self.folder);
+            let size: u64 = nodes.iter().map(|node| node.size.unwrap_or(0)).sum();
+            format!("{}  |  {}", fl!("status-items", items = nodes.len()), cosmic::units::size(size))
+        };
+        widget::column::with_children([
+            widget::divider::horizontal::default().into(),
+            widget::container(widget::text::caption(text))
+                .padding([space_xxxs, space_s])
+                .width(Length::Fill)
+                .into(),
+        ])
+        .into()
     }
 }
 

@@ -5,6 +5,7 @@ mod browser;
 mod cli;
 mod engine;
 mod localize;
+mod menu;
 mod progress;
 mod spawn;
 mod unity;

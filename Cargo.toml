@@ -12,8 +12,12 @@ libc = "0.2"
 # CP866 and CP1251 for zip names written without the UTF-8 flag; the same crate wmde-edit
 # reads text files with.
 encoding_rs = "0.8"
-# The icon of a file inside an archive, guessed from its name; already in the graph.
-mime_guess = "2.0.5"
+# The type of a file inside an archive, its icon and what it is called, guessed from its
+# name the way the file manager does; libgio comes with glib2, which the package needs for
+# `gio open` anyway.
+gio = "0.22"
+# "Delete after packing" moves the packed files to the trash, as the viewer's Delete does.
+trash = "5.2.5"
 # file:// lists of files dropped on the window; already in the graph.
 url = "2.5"
 tracing = "0.1.44"

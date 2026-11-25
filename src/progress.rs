@@ -23,7 +23,7 @@ use cosmic::widget;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use crate::app::Message;
-use crate::engine::create::{self, Format, Level};
+use crate::engine::create::{self, After, Format, Level, Step};
 use crate::engine::edit;
 use crate::engine::extract::{self, Ask, Outcome, Request, Resolution};
 use crate::engine::{CodePage, Control, Error};
@@ -41,7 +41,7 @@ pub const PROGRESS_APP_ID: &str = "fun.wmde.Archiver.progress";
 const RUNNING_SIZE: Size = Size::new(460.0, 200.0);
 const QUESTION_SIZE: Size = Size::new(500.0, 330.0);
 const REPORT_SIZE: Size = Size::new(520.0, 420.0);
-const FORM_SIZE: Size = Size::new(480.0, 620.0);
+const FORM_SIZE: Size = Size::new(480.0, 700.0);
 const MIN_SIZE: Size = Size::new(360.0, 170.0);
 
 /// How long a job runs before it is worth a window. Unpacking a small archive finishes well
@@ -69,7 +69,7 @@ pub enum Event {
     /// `None` cancels the job.
     Conflict(PathBuf, mpsc::Sender<Option<(Resolution, bool)>>),
     Unpacked(Arc<Result<Outcome, Error>>),
-    Packed(Arc<Result<(), Error>>),
+    Packed(Arc<Result<(), (Step, Error)>>),
     Tested(Arc<Result<(), Error>>),
     Edited(Arc<Result<(), Error>>),
 }
@@ -114,6 +114,10 @@ pub struct Form {
     pub level: usize,
     pub password: String,
     pub hide_names: bool,
+    /// Read the new archive through once it is written.
+    pub test: bool,
+    /// Move the packed files to the trash once the archive is written (and tested).
+    pub trash: bool,
     pub error: Option<String>,
 }
 
@@ -155,8 +159,21 @@ impl Form {
                 .unwrap_or(2),
             password: String::new(),
             hide_names: false,
+            // Neither is remembered: losing the originals is never a default.
+            test: false,
+            trash: false,
             error: None,
         }
+    }
+
+    /// Another folder for the archive, from the folder chooser.
+    pub fn set_folder(&mut self, folder: PathBuf) {
+        self.folder = folder;
+        self.error = None;
+    }
+
+    pub fn folder(&self) -> &Path {
+        &self.folder
     }
 
     pub fn format(&self) -> Format {
@@ -207,10 +224,16 @@ impl Form {
                 .id(name_id())
                 .into(),
         ));
-        controls = controls.push(widget::text::caption(fl!(
-            "create-in",
-            folder = self.folder.to_string_lossy()
-        )));
+        controls = controls.push(
+            widget::row::with_children([
+                widget::text::caption(fl!("create-in", folder = self.folder.to_string_lossy()))
+                    .width(Length::Fill)
+                    .into(),
+                widget::button::standard(fl!("browse")).on_press(Message::FormBrowse).into(),
+            ])
+            .spacing(spacing.space_xxs)
+            .align_y(Alignment::Center),
+        );
         controls = controls.push(field(
             fl!("format"),
             widget::dropdown(&self.format_labels, Some(self.format), Message::FormFormat).into(),
@@ -236,6 +259,16 @@ impl Form {
                 );
             }
         }
+        controls = controls.push(
+            widget::checkbox(self.test)
+                .label(fl!("test-after"))
+                .on_toggle(Message::FormTest),
+        );
+        controls = controls.push(
+            widget::checkbox(self.trash)
+                .label(fl!("trash-after"))
+                .on_toggle(Message::FormTrash),
+        );
         if let Some(error) = &self.error {
             controls = controls.push(widget::text::caption(error.clone()));
         }
@@ -287,6 +320,9 @@ pub struct Job {
     pub problems: Vec<Problem>,
     /// The last whole percent sent to the panel.
     pub published: Option<u8>,
+    /// The title of the report when it is not the work's usual one: an archive that was
+    /// written but failed its test, or whose files stayed out of the trash.
+    pub report_title: Option<String>,
 }
 
 impl Job {
@@ -374,6 +410,7 @@ impl Job {
             started: Instant::now(),
             problems: Vec::new(),
             published: None,
+            report_title: None,
         }
     }
 
@@ -481,8 +518,12 @@ impl Job {
         };
         remember(request.format, request.level);
         *target = Some(request.target.clone());
+        let after = After {
+            test: form.test,
+            trash: form.trash,
+        };
         self.started = Instant::now();
-        Some(self.run(move |control, _| Event::Packed(Arc::new(create::create(&request, control)))))
+        Some(self.run(move |control, _| Event::Packed(Arc::new(create::pack(&request, after, control)))))
     }
 
     /// Runs `work` on a thread of its own and turns what it sends into messages.
@@ -685,6 +726,7 @@ impl Job {
             lines = lines.push(widget::text::body(notice.clone()));
         }
         let title = match self.work {
+            _ if self.report_title.is_some() => self.report_title.clone().unwrap_or_default(),
             Work::Pack { .. } => fl!("pack-failed"),
             Work::Test { .. } if self.problems.is_empty() => fl!("test-passed"),
             Work::Test { .. } => fl!("test-failed"),

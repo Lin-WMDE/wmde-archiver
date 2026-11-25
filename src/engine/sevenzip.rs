@@ -87,12 +87,14 @@ pub fn list(path: &Path, password: Option<&str>) -> Result<Listing, Error> {
     if let Some(error) = judge(&run, password) {
         return Err(error);
     }
+    let rar = super::format::is_rar(path)?;
     Ok(Listing {
         entries: parse_listing(&String::from_utf8_lossy(&run.stdout)),
         code_page: None,
         backslashes: false,
         // 7z itself rewrites a 7z; RAR needs RARLAB's program.
-        editable: !super::format::is_rar(path)? || super::rar::available(),
+        editable: !rar || super::rar::available(),
+        format: if rar { "RAR" } else { "7z" }.to_owned(),
     })
 }
 
