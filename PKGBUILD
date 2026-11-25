@@ -15,8 +15,8 @@ url="https://wmde.fun"
 license=('GPL-3.0-only')
 # runtime: wayland client (libcosmic winit/wayland). Vulkan is reached through dlopen,
 # so makepkg cannot see it in ldd - the loader and a driver come from wmde-desktop.
-# xdg-utils: a file opened from an archive goes to its application through xdg-open.
-depends=('glibc' 'gcc-libs' 'wayland' 'libarchive' '7zip' 'xdg-utils')
+# glib2: a file opened from an archive goes to its application through `gio open`.
+depends=('glibc' 'gcc-libs' 'wayland' 'libarchive' '7zip' 'glib2')
 optdepends=('wmde-icons-base: WMDE icon theme'
             'rar: create and change RAR archives (AUR, proprietary)')
 makedepends=('rust' 'cargo' 'just' 'git' 'wayland' 'clang' 'lld' 'pkgconf' 'libarchive')

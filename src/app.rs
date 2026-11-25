@@ -987,8 +987,14 @@ fn ask_archive() -> Task<Message> {
 }
 
 /// Hands a file to the application the system opens it with.
+///
+/// Through `gio open`, not `xdg-open`: the latter knows no WMDE desktop, falls back to its
+/// generic mode and types a file by its content alone, so a short text file comes out as
+/// `application/octet-stream` and lands in the browser. GIO types it by name and content, as
+/// Files does, and reads `wmde-mimeapps.list`.
 fn open_with_application(file: &Path) {
-    let mut command = process::Command::new("xdg-open");
+    let mut command = process::Command::new("gio");
+    command.arg("open");
     command.arg(file);
     if let Err(error) = crate::spawn::detached(&mut command) {
         tracing::error!("could not open {}: {error}", file.display());

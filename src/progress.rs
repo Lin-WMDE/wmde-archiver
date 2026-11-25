@@ -381,10 +381,6 @@ impl Job {
         matches!(self.work, Work::Unpack { .. })
     }
 
-    pub fn is_pack(&self) -> bool {
-        matches!(self.work, Work::Pack { .. })
-    }
-
     pub fn form_mut(&mut self) -> Option<&mut Form> {
         match &mut self.work {
             Work::Pack { form, .. } => Some(form),
