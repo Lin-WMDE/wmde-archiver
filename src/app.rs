@@ -445,10 +445,14 @@ impl App {
     fn menu_state(&self) -> menu::State {
         let idle = self.job.is_none();
         let Some(browser) = &self.browser else {
-            return menu::State::default();
+            return menu::State {
+                idle,
+                ..menu::State::default()
+            };
         };
         let ready = idle && browser.is_ready();
         menu::State {
+            idle,
             ready,
             editable: ready && browser.editable(),
             selected: browser.selected_count(),
@@ -460,7 +464,7 @@ impl App {
     fn menu_action(&mut self, action: Action) -> Task<Message> {
         let state = self.menu_state();
         match action {
-            Action::OpenArchive if self.job.is_none() => return ask_archive(),
+            Action::OpenArchive if state.idle => return ask_archive(),
             Action::Close => {
                 if let Some(id) = self.core.main_window_id() {
                     return window::close(id);

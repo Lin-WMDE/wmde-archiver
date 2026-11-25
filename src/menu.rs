@@ -49,6 +49,8 @@ impl menu::Action for Action {
 /// What the commands can act on right now.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct State {
+    /// No job runs.
+    pub idle: bool,
     /// An archive is listed and no job runs.
     pub ready: bool,
     /// Files can be added to and deleted from it.
@@ -97,7 +99,7 @@ pub fn page_label(page: CodePage) -> String {
 #[allow(clippy::implicit_hasher)]
 pub fn bar<'a>(core: &Core, key_binds: &HashMap<KeyBind, Action>, state: State) -> Element<'a, Message> {
     let file = vec![
-        entry(fl!("menu-open-archive"), Action::OpenArchive, true),
+        entry(fl!("menu-open-archive"), Action::OpenArchive, state.idle),
         entry(fl!("menu-info"), Action::Info, state.ready),
         menu::Item::Divider,
         entry(fl!("close"), Action::Close, true),
