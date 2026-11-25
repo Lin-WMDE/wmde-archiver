@@ -402,3 +402,97 @@ fn seven_zip_passwords_go_through_stdin() {
     unpack(&archive, &temp.join("o2"), Some("пароль"), false).unwrap();
     assert_eq!(fs::read(temp.join("o2/a.txt")).unwrap(), b"secret data");
 }
+
+use super::create::{self, Format, Level};
+
+/// A small tree to pack: a folder with a file and a link, and a file beside it.
+fn source_tree(temp: &Temp) -> Vec<PathBuf> {
+    let src = temp.join("src");
+    fs::create_dir_all(src.join("album")).unwrap();
+    fs::write(src.join("album/photo.txt"), "кадр ".repeat(2000)).unwrap();
+    std::os::unix::fs::symlink("photo.txt", src.join("album/cover")).unwrap();
+    fs::write(src.join("readme.txt"), b"read me").unwrap();
+    vec![src.join("album"), src.join("readme.txt")]
+}
+
+fn pack(sources: &[PathBuf], target: &Path, format: Format, level: Level, password: Option<&str>, hide_names: bool) -> Result<(), Error> {
+    let request = create::Request {
+        sources: sources.to_vec(),
+        target: target.to_path_buf(),
+        format,
+        level,
+        password: password.map(str::to_owned),
+        hide_names,
+    };
+    create::create(&request, &Control::default())
+}
+
+#[test]
+fn every_format_packs_and_comes_back() {
+    let temp = Temp::new("pack");
+    let sources = source_tree(&temp);
+    let mut formats = vec![Format::Zip, Format::TarZst, Format::TarXz, Format::TarGz];
+    if seven_zip().is_some() {
+        formats.push(Format::SevenZip);
+    }
+    for format in formats {
+        let target = temp.join(&format!("set{}", format.extension()));
+        pack(&sources, &target, format, Level::Normal, None, false).unwrap();
+        extract::test(&target, None, &Control::default()).unwrap();
+        let out = temp.join(&format!("out-{}", format.key()));
+        unpack(&target, &out, None, false).unwrap();
+        assert_eq!(
+            tree(&out),
+            ["album/", "album/cover", "album/photo.txt", "readme.txt"],
+            "{format:?}"
+        );
+        assert_eq!(fs::read_link(out.join("album/cover")).unwrap(), Path::new("photo.txt"));
+        assert_eq!(fs::read(out.join("readme.txt")).unwrap(), b"read me");
+    }
+}
+
+#[test]
+fn the_level_is_honoured() {
+    let temp = Temp::new("levels");
+    let sources = source_tree(&temp);
+    let stored = temp.join("stored.zip");
+    let packed = temp.join("packed.zip");
+    pack(&sources, &stored, Format::Zip, Level::Store, None, false).unwrap();
+    pack(&sources, &packed, Format::Zip, Level::Maximum, None, false).unwrap();
+    assert!(fs::metadata(&stored).unwrap().len() > 2 * fs::metadata(&packed).unwrap().len());
+}
+
+#[test]
+fn packed_passwords_hold() {
+    let temp = Temp::new("packpw");
+    let sources = source_tree(&temp);
+    let zip = temp.join("locked.zip");
+    pack(&sources, &zip, Format::Zip, Level::Normal, Some("ключ"), false).unwrap();
+    assert!(matches!(unpack(&zip, &temp.join("o1"), None, false), Err(Error::PasswordRequired)));
+    unpack(&zip, &temp.join("o2"), Some("ключ"), false).unwrap();
+    assert_eq!(fs::read(temp.join("o2/readme.txt")).unwrap(), b"read me");
+
+    // tar has no password; one given anyway is ignored rather than pretended.
+    let tar = temp.join("open.tar.gz");
+    pack(&sources, &tar, Format::TarGz, Level::Normal, Some("ключ"), false).unwrap();
+    unpack(&tar, &temp.join("o3"), None, false).unwrap();
+
+    if seven_zip().is_some() {
+        let seven = temp.join("hidden.7z");
+        pack(&sources, &seven, Format::SevenZip, Level::Fast, Some("ключ"), true).unwrap();
+        assert!(matches!(super::list(&seven, None, None), Err(Error::PasswordRequired)));
+        assert_eq!(super::list(&seven, Some("ключ"), None).unwrap().entries.len(), 4);
+    }
+}
+
+#[test]
+fn an_existing_target_is_never_replaced() {
+    let temp = Temp::new("taken");
+    let sources = source_tree(&temp);
+    let target = temp.join("taken.zip");
+    fs::write(&target, b"somebody's file").unwrap();
+    assert!(pack(&sources, &target, Format::Zip, Level::Normal, None, false).is_err());
+    assert_eq!(fs::read(&target).unwrap(), b"somebody's file");
+    // No partial archive is left next to it.
+    assert!(fs::read_dir(&temp.0).unwrap().all(|item| !item.unwrap().file_name().to_string_lossy().starts_with(".wmde-archiver")));
+}

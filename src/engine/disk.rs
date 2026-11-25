@@ -93,6 +93,38 @@ pub fn place_link(root: &Path, rel: &str, target: &str) -> Result<bool, Error> {
     Ok(true)
 }
 
+/// Renames `from` to `to` unless `to` exists: a finished archive never replaces a file that
+/// appeared under its name while it was being written.
+pub fn rename_noreplace(from: &Path, to: &Path) -> Result<(), Error> {
+    use std::os::unix::ffi::OsStrExt;
+    let cstring = |path: &Path| {
+        std::ffi::CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| Error::Io(io::ErrorKind::InvalidInput.into()))
+    };
+    let (from_c, to_c) = (cstring(from)?, cstring(to)?);
+    // SAFETY: two valid C strings, both relative to the working directory or absolute.
+    let rc = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from_c.as_ptr(),
+            libc::AT_FDCWD,
+            to_c.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::EINVAL) {
+        // A file system without RENAME_NOREPLACE: a hard link fails on an existing name too.
+        fs::hard_link(from, to)?;
+        fs::remove_file(from)?;
+        return Ok(());
+    }
+    Err(error.into())
+}
+
 /// Keeps an unpack from filling the disk. Counts down a budget of free space and asks the
 /// file system again only when the budget runs out, so the check costs nothing per block.
 pub struct Space {

@@ -39,3 +39,26 @@ skipped-unsafe = {$count ->
 error-unsupported = це не архів або його формат не підтримується
 error-corrupt = архів пошкоджено ({$details})
 error-no-space = на диску бракує місця
+
+## Створення архіву
+
+create-title = Створити архів
+create = Створити
+create-in = У {$folder}
+archive = Архів
+name = Назва
+format = Формат
+level = Стиснення
+level-store = Без стиснення
+level-fast = Швидке
+level-normal = Звичайне
+level-maximum = Максимальне
+password = Пароль
+password-none = Без пароля
+hide-names = Шифрувати також назви файлів
+name-empty = Дайте архіву назву
+name-slash = Назва не може містити «/»
+name-taken = «{$name}» тут уже існує
+packing-title = Пакування
+packing = Пакування «{$archive}»
+pack-failed = Архів не створено

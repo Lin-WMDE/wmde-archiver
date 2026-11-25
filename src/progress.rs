@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! The progress window and the job behind it: unpacking one archive after another, asking
-//! for a folder, a password or what to do with a name that is taken, and saying what went
-//! wrong at the end.
+//! The progress window and the job behind it.
+//!
+//! Two kinds of job: unpacking one archive after another, asking for a folder, a password or
+//! what to do with a name that is taken; and packing files into a new archive, asking first
+//! how. Either says what went wrong at the end.
 //!
 //! The engine runs on a thread of its own. It reports through a channel the window reads as
 //! a stream of messages; a question it asks blocks that thread until the window answers.
@@ -13,6 +15,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use cosmic::app::{Chrome, Core, Task, WindowPreset};
+use cosmic::cosmic_config::{self, ConfigGet, ConfigSet};
 use cosmic::iced::futures::stream;
 use cosmic::iced::{Alignment, Length, Size, window};
 use cosmic::prelude::*;
@@ -20,6 +23,7 @@ use cosmic::widget;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use crate::app::Message;
+use crate::engine::create::{self, Format, Level};
 use crate::engine::extract::{self, Ask, Outcome, Request, Resolution};
 use crate::engine::{Control, Error};
 use crate::fl;
@@ -32,14 +36,21 @@ pub const PROGRESS_APP_ID: &str = "fun.wmde.Archiver.progress";
 
 /// Resizable, as the file manager's operations window is; no maximize, nothing to fill a
 /// screen with.
-pub const PROGRESS_WINDOW: WindowPreset =
+const UNPACK_WINDOW: WindowPreset =
     WindowPreset::utility(Size::new(460.0, 200.0), Size::new(360.0, 170.0));
+
+/// Packing opens on the form, which needs the room; the progress that follows it fits.
+const PACK_WINDOW: WindowPreset =
+    WindowPreset::utility(Size::new(460.0, 460.0), Size::new(360.0, 400.0));
 
 /// How long a job runs before it is worth a window. Unpacking a small archive finishes well
 /// inside this, and nothing flashes on screen.
-pub const OPEN_DELAY: Duration = Duration::from_millis(500);
+const OPEN_DELAY: Duration = Duration::from_millis(500);
 
-/// Where the archives go.
+/// The settings the form remembers between runs.
+const CONFIG_VERSION: u64 = 1;
+
+/// Where unpacked archives go.
 #[derive(Clone, Debug)]
 pub enum Destination {
     /// Next to each archive, in a folder named after it unless it has a single top item.
@@ -56,7 +67,8 @@ pub enum Event {
     /// A file is about to land where one already is. The answer goes back on the sender;
     /// `None` cancels the job.
     Conflict(PathBuf, mpsc::Sender<Option<(Resolution, bool)>>),
-    Done(Arc<Result<Outcome, Error>>),
+    Unpacked(Arc<Result<Outcome, Error>>),
+    Packed(Arc<Result<(), Error>>),
 }
 
 /// Where the job stands.
@@ -64,6 +76,8 @@ pub enum Event {
 pub enum Phase {
     /// Waiting for the folder chooser.
     Choosing,
+    /// The form for a new archive.
+    Form,
     Running,
     Password { input: String, wrong: bool },
     Conflict {
@@ -71,7 +85,7 @@ pub enum Phase {
         reply: mpsc::Sender<Option<(Resolution, bool)>>,
         for_all: bool,
     },
-    /// All archives done, with something to report.
+    /// Done, with something to report.
     Finished,
 }
 
@@ -84,11 +98,172 @@ pub struct Problem {
     pub names: Vec<String>,
 }
 
+/// The form for a new archive.
+#[derive(Debug)]
+pub struct Form {
+    sources: Vec<PathBuf>,
+    folder: PathBuf,
+    pub name: String,
+    formats: Vec<Format>,
+    format_labels: Vec<String>,
+    pub format: usize,
+    level_labels: Vec<String>,
+    pub level: usize,
+    pub password: String,
+    pub hide_names: bool,
+    pub error: Option<String>,
+}
+
+impl Form {
+    fn new(sources: Vec<PathBuf>) -> Self {
+        let folder = sources
+            .first()
+            .and_then(|source| source.parent())
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        // One file: its name without its extension, as Windows names a zipped file. Several:
+        // the folder that holds them.
+        let name = match sources.as_slice() {
+            [only] if only.is_dir() => file_name(only),
+            [only] => {
+                let name = file_name(only);
+                match name.rsplit_once('.') {
+                    Some((stem, _)) if !stem.is_empty() => stem.to_owned(),
+                    _ => name,
+                }
+            }
+            _ => Some(file_name(&folder)).filter(|name| !name.is_empty()).unwrap_or_else(|| fl!("archive")),
+        };
+        let formats: Vec<Format> = Format::ALL.into_iter().filter(|format| format.available()).collect();
+        let (remembered_format, remembered_level) = remembered();
+        Form {
+            sources,
+            folder,
+            name,
+            format_labels: formats.iter().map(|format| format.key().to_owned()).collect(),
+            format: remembered_format
+                .and_then(|wanted| formats.iter().position(|format| *format == wanted))
+                .unwrap_or(0),
+            formats,
+            level_labels: Level::ALL.into_iter().map(level_label).collect(),
+            level: Level::ALL
+                .iter()
+                .position(|level| *level == remembered_level.unwrap_or_default())
+                .unwrap_or(2),
+            password: String::new(),
+            hide_names: false,
+            error: None,
+        }
+    }
+
+    pub fn format(&self) -> Format {
+        self.formats[self.format]
+    }
+
+    fn level(&self) -> Level {
+        Level::ALL[self.level]
+    }
+
+    fn target(&self) -> PathBuf {
+        self.folder.join(format!("{}{}", self.name.trim(), self.format().extension()))
+    }
+
+    /// The request the form describes, or what is wrong with it.
+    fn request(&self) -> Result<create::Request, String> {
+        let name = self.name.trim();
+        if name.is_empty() {
+            return Err(fl!("name-empty"));
+        }
+        if name.contains('/') {
+            return Err(fl!("name-slash"));
+        }
+        let target = self.target();
+        if std::fs::symlink_metadata(&target).is_ok() {
+            return Err(fl!("name-taken", name = file_name(&target)));
+        }
+        let format = self.format();
+        let password = (format.encrypts() && !self.password.is_empty()).then(|| self.password.clone());
+        Ok(create::Request {
+            sources: self.sources.clone(),
+            target,
+            format,
+            level: self.level(),
+            hide_names: password.is_some() && format.hides_names() && self.hide_names,
+            password,
+        })
+    }
+
+    fn view(&self) -> Element<'_, Message> {
+        let spacing = cosmic::theme::spacing();
+        let mut controls = widget::column::with_capacity(6).spacing(spacing.space_s);
+        controls = controls.push(field(
+            fl!("name"),
+            widget::text_input("", self.name.clone())
+                .on_input(Message::FormName)
+                .on_submit(|_| Message::FormCreate)
+                .id(name_id())
+                .into(),
+        ));
+        controls = controls.push(widget::text::caption(fl!(
+            "create-in",
+            folder = self.folder.to_string_lossy()
+        )));
+        controls = controls.push(field(
+            fl!("format"),
+            widget::dropdown(&self.format_labels, Some(self.format), Message::FormFormat).into(),
+        ));
+        controls = controls.push(field(
+            fl!("level"),
+            widget::dropdown(&self.level_labels, Some(self.level), Message::FormLevel).into(),
+        ));
+        if self.format().encrypts() {
+            controls = controls.push(field(
+                fl!("password"),
+                widget::text_input(fl!("password-none"), self.password.clone())
+                    .password()
+                    .on_input(Message::FormPassword)
+                    .on_submit(|_| Message::FormCreate)
+                    .into(),
+            ));
+            if self.format().hides_names() && !self.password.is_empty() {
+                controls = controls.push(
+                    widget::checkbox(self.hide_names)
+                        .label(fl!("hide-names"))
+                        .on_toggle(Message::FormHideNames),
+                );
+            }
+        }
+        if let Some(error) = &self.error {
+            controls = controls.push(widget::text::caption(error.clone()));
+        }
+
+        widget::dialog()
+            .title(fl!("create-title"))
+            .control(controls)
+            .primary_action(widget::button::suggested(fl!("create")).on_press(Message::FormCreate))
+            .secondary_action(widget::button::standard(fl!("cancel")).on_press(Message::Close))
+            .into()
+    }
+}
+
+/// What the job does.
+#[derive(Debug)]
+enum Work {
+    Unpack {
+        archives: Vec<PathBuf>,
+        destination: Destination,
+        index: usize,
+        password: Option<String>,
+    },
+    Pack {
+        form: Form,
+        /// The archive being written, once the form is done.
+        target: Option<PathBuf>,
+    },
+}
+
 pub struct Job {
-    archives: Vec<PathBuf>,
-    pub destination: Destination,
-    index: usize,
-    password: Option<String>,
+    work: Work,
     pub phase: Phase,
     control: Arc<Control>,
     started: Instant,
@@ -98,16 +273,35 @@ pub struct Job {
 }
 
 impl Job {
-    pub fn new(archives: Vec<PathBuf>, destination: Destination) -> Self {
+    pub fn unpack(archives: Vec<PathBuf>, destination: Destination) -> Self {
         let phase = match destination {
             Destination::Ask => Phase::Choosing,
             _ => Phase::Running,
         };
+        Self::with(
+            Work::Unpack {
+                archives,
+                destination,
+                index: 0,
+                password: None,
+            },
+            phase,
+        )
+    }
+
+    pub fn pack(sources: Vec<PathBuf>) -> Self {
+        Self::with(
+            Work::Pack {
+                form: Form::new(sources),
+                target: None,
+            },
+            Phase::Form,
+        )
+    }
+
+    fn with(work: Work, phase: Phase) -> Self {
         Job {
-            archives,
-            destination,
-            index: 0,
-            password: None,
+            work,
             phase,
             control: Arc::new(Control::default()),
             started: Instant::now(),
@@ -116,18 +310,44 @@ impl Job {
         }
     }
 
-    fn archive(&self) -> &Path {
-        &self.archives[self.index]
+    pub fn is_pack(&self) -> bool {
+        matches!(self.work, Work::Pack { .. })
     }
 
+    pub fn form_mut(&mut self) -> Option<&mut Form> {
+        match &mut self.work {
+            Work::Pack { form, .. } => Some(form),
+            Work::Unpack { .. } => None,
+        }
+    }
+
+    /// The archive the job is working on, by name.
     fn archive_name(&self) -> String {
-        file_name(self.archive())
+        match &self.work {
+            Work::Unpack { archives, index, .. } => archives.get(*index).map(|a| file_name(a)).unwrap_or_default(),
+            Work::Pack { form, target } => target.as_deref().map_or_else(|| form.name.clone(), file_name),
+        }
+    }
+
+    pub fn set_destination(&mut self, folder: PathBuf) {
+        if let Work::Unpack { destination, .. } = &mut self.work {
+            *destination = Destination::Folder(folder);
+        }
     }
 
     /// Starts the engine on the current archive.
     pub fn start(&mut self) -> Task<Message> {
-        let archive = self.archive().to_path_buf();
-        let (destination, smart) = match &self.destination {
+        let Work::Unpack {
+            archives,
+            destination,
+            index,
+            password,
+        } = &self.work
+        else {
+            return Task::none();
+        };
+        let archive = archives[*index].clone();
+        let (destination, smart) = match destination {
             Destination::Folder(folder) => (folder.clone(), false),
             Destination::Beside | Destination::Ask => (
                 archive.parent().map(Path::to_path_buf).unwrap_or_default(),
@@ -137,19 +357,47 @@ impl Job {
         let request = Request {
             archive,
             destination,
-            password: self.password.clone(),
+            password: password.clone(),
             smart,
             ..Request::default()
         };
+        self.run(move |control, tx| {
+            let asker = Asker(tx.clone());
+            Event::Unpacked(Arc::new(extract::extract(&request, control, &asker)))
+        })
+    }
+
+    /// Checks the form and, if it holds, starts packing. `None` when the form has an error,
+    /// which it now shows.
+    pub fn submit(&mut self) -> Option<Task<Message>> {
+        let Work::Pack { form, target } = &mut self.work else {
+            return None;
+        };
+        let request = match form.request() {
+            Ok(request) => request,
+            Err(error) => {
+                form.error = Some(error);
+                return None;
+            }
+        };
+        remember(request.format, request.level);
+        *target = Some(request.target.clone());
+        self.started = Instant::now();
+        Some(self.run(move |control, _| Event::Packed(Arc::new(create::create(&request, control)))))
+    }
+
+    /// Runs `work` on a thread of its own and turns what it sends into messages.
+    fn run(
+        &mut self,
+        work: impl FnOnce(&Control, &UnboundedSender<Event>) -> Event + Send + 'static,
+    ) -> Task<Message> {
         self.phase = Phase::Running;
         self.control = Arc::new(Control::default());
         let control = self.control.clone();
-
         let (tx, mut rx) = unbounded_channel();
         std::thread::spawn(move || {
-            let asker = Asker(tx.clone());
-            let result = extract::extract(&request, &control, &asker);
-            let _ = tx.send(Event::Done(Arc::new(result)));
+            let event = work(&control, &tx);
+            let _ = tx.send(event);
         });
         cosmic::task::stream(stream::poll_fn(move |context| {
             rx.poll_recv(context).map(|event| event.map(Message::Worker))
@@ -165,26 +413,41 @@ impl Job {
         self.started.elapsed() >= OPEN_DELAY
     }
 
-    /// The fraction done over all archives.
+    /// The fraction done over the whole job.
     pub fn fraction(&self) -> f32 {
         let current = self.control.fraction().unwrap_or(0.0);
-        // reason: a handful of archives; f32 is plenty for a progress bar.
-        #[allow(clippy::cast_precision_loss)]
-        let total = self.archives.len() as f32;
-        #[allow(clippy::cast_precision_loss)]
-        let done = self.index as f32;
-        ((done + current) / total).clamp(0.0, 1.0)
+        match &self.work {
+            Work::Unpack { archives, index, .. } => {
+                // reason: a handful of archives; f32 is plenty for a progress bar.
+                #[allow(clippy::cast_precision_loss)]
+                let (done, total) = (*index as f32, archives.len() as f32);
+                ((done + current) / total).clamp(0.0, 1.0)
+            }
+            Work::Pack { .. } => current,
+        }
     }
 
     /// Moves to the next archive; `false` when there is none.
     pub fn advance(&mut self) -> bool {
-        self.index += 1;
-        self.password = None;
-        self.index < self.archives.len()
+        match &mut self.work {
+            Work::Unpack {
+                archives,
+                index,
+                password,
+                ..
+            } => {
+                *index += 1;
+                *password = None;
+                *index < archives.len()
+            }
+            Work::Pack { .. } => false,
+        }
     }
 
-    pub fn set_password(&mut self, password: String) {
-        self.password = Some(password);
+    pub fn set_password(&mut self, given: String) {
+        if let Work::Unpack { password, .. } = &mut self.work {
+            *password = Some(given);
+        }
     }
 
     /// Records what an archive left out or why it failed.
@@ -196,6 +459,19 @@ impl Job {
         });
     }
 
+    pub fn preset(&self) -> WindowPreset {
+        if self.is_pack() { PACK_WINDOW } else { UNPACK_WINDOW }
+    }
+
+    /// The title the compositor shows, read once when the window opens.
+    pub fn window_title(&self) -> String {
+        if self.is_pack() {
+            fl!("packing-title")
+        } else {
+            fl!("progress-title")
+        }
+    }
+
     /// The title in the window's header bar: it is redrawn every frame, so it can count.
     pub fn header_title(&self) -> String {
         match self.phase {
@@ -205,29 +481,36 @@ impl Job {
                 let percent = (self.fraction() * 100.0) as u32;
                 fl!("progress-percent", percent = percent)
             }
-            _ => fl!("progress-title"),
+            Phase::Form => fl!("create-title"),
+            _ => self.window_title(),
         }
     }
 
     pub fn view(&self) -> Element<'_, Message> {
-        match &self.phase {
-            Phase::Choosing => widget::space::horizontal().into(),
-            Phase::Running => self.running_view(),
-            Phase::Password { input, wrong } => self.password_view(input, *wrong),
-            Phase::Conflict { path, for_all, .. } => conflict_view(path, *for_all),
-            Phase::Finished => self.finished_view(),
+        match (&self.phase, &self.work) {
+            (Phase::Form, Work::Pack { form, .. }) => form.view(),
+            (Phase::Running, _) => self.running_view(),
+            (Phase::Password { input, wrong }, _) => self.password_view(input, *wrong),
+            (Phase::Conflict { path, for_all, .. }, _) => conflict_view(path, *for_all),
+            (Phase::Finished, _) => self.finished_view(),
+            _ => widget::space::horizontal().into(),
         }
     }
 
     fn running_view(&self) -> Element<'_, Message> {
         let spacing = cosmic::theme::spacing();
-        let (space_xxs, space_s) = (spacing.space_xxs, spacing.space_s);
-
-        let mut what = fl!("unpacking", archive = self.archive_name());
-        if self.archives.len() > 1 {
-            let (number, count) = (self.index + 1, self.archives.len());
-            what = fl!("unpacking-of", what = what, number = number, count = count);
-        }
+        let what = match &self.work {
+            Work::Unpack { archives, index, .. } => {
+                let what = fl!("unpacking", archive = self.archive_name());
+                if archives.len() > 1 {
+                    let (number, count) = (index + 1, archives.len());
+                    fl!("unpacking-of", what = what, number = number, count = count)
+                } else {
+                    what
+                }
+            }
+            Work::Pack { .. } => fl!("packing", archive = self.archive_name()),
+        };
         widget::column::with_children([
             widget::text::body(what).into(),
             widget::determinate_linear(self.fraction())
@@ -241,12 +524,12 @@ impl Job {
                     .on_press(Message::Cancel)
                     .into(),
             ])
-            .spacing(space_xxs)
+            .spacing(spacing.space_xxs)
             .align_y(Alignment::Center)
             .into(),
         ])
-        .spacing(space_xxs)
-        .padding(space_s)
+        .spacing(spacing.space_xxs)
+        .padding(spacing.space_s)
         .width(Length::Fill)
         .into()
     }
@@ -281,12 +564,24 @@ impl Job {
                 lines = lines.push(widget::text::caption(name.clone()));
             }
         }
+        let title = if self.is_pack() {
+            fl!("pack-failed")
+        } else {
+            fl!("finished-title")
+        };
         widget::dialog()
-            .title(fl!("finished-title"))
+            .title(title)
             .control(widget::scrollable(lines).height(Length::Fill))
             .primary_action(widget::button::standard(fl!("close")).on_press(Message::Close))
             .into()
     }
+}
+
+/// A labelled control of the form: the label over it.
+fn field<'a>(label: String, control: Element<'a, Message>) -> Element<'a, Message> {
+    widget::column::with_children([widget::text::body(label).into(), control])
+        .spacing(cosmic::theme::spacing().space_xxxs)
+        .into()
 }
 
 fn conflict_view(path: &Path, for_all: bool) -> Element<'_, Message> {
@@ -305,9 +600,47 @@ fn conflict_view(path: &Path, for_all: bool) -> Element<'_, Message> {
         .into()
 }
 
+fn level_label(level: Level) -> String {
+    match level {
+        Level::Store => fl!("level-store"),
+        Level::Fast => fl!("level-fast"),
+        Level::Normal => fl!("level-normal"),
+        Level::Maximum => fl!("level-maximum"),
+    }
+}
+
+/// The format and level the form was last submitted with.
+fn remembered() -> (Option<Format>, Option<Level>) {
+    let Ok(config) = cosmic_config::Config::new(crate::app::APP_ID, CONFIG_VERSION) else {
+        return (None, None);
+    };
+    let format = config.get::<String>("format").ok().and_then(|key| Format::from_key(&key));
+    let level = config.get::<String>("level").ok().and_then(|key| Level::from_key(&key));
+    (format, level)
+}
+
+fn remember(format: Format, level: Level) {
+    match cosmic_config::Config::new(crate::app::APP_ID, CONFIG_VERSION) {
+        Ok(config) => {
+            if let Err(error) = config
+                .set("format", format.key().to_owned())
+                .and_then(|()| config.set("level", level.key().to_owned()))
+            {
+                tracing::warn!("could not remember the archive format: {error}");
+            }
+        }
+        Err(error) => tracing::warn!("no settings for {}: {error}", crate::app::APP_ID),
+    }
+}
+
 /// The password field, named so it can take the keyboard when the question appears.
 pub fn password_id() -> widget::Id {
     widget::Id::new("password")
+}
+
+/// The name field of the form, which takes the keyboard when the form opens.
+pub fn name_id() -> widget::Id {
+    widget::Id::new("name")
 }
 
 /// What the window says about an error the engine returned.
@@ -323,8 +656,14 @@ pub fn describe(error: &Error) -> String {
 }
 
 /// Draws the progress window.
-pub fn frame<'a>(core: &Core, id: window::Id, title: String, body: Element<'a, Message>) -> Element<'a, Message> {
-    PROGRESS_WINDOW.view(
+pub fn frame<'a>(
+    core: &Core,
+    id: window::Id,
+    preset: WindowPreset,
+    title: String,
+    body: Element<'a, Message>,
+) -> Element<'a, Message> {
+    preset.view(
         core,
         id,
         Chrome::dialog(title, Message::WindowCloseRequest(id), Message::WindowDrag(id)),

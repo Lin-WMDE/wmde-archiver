@@ -38,3 +38,26 @@ skipped-unsafe = {$count ->
 error-unsupported = not an archive, or a format this program does not read
 error-corrupt = the archive is damaged ({$details})
 error-no-space = not enough space on the disk
+
+## Creating an archive
+
+create-title = Create archive
+create = Create
+create-in = In {$folder}
+archive = Archive
+name = Name
+format = Format
+level = Compression
+level-store = No compression
+level-fast = Fast
+level-normal = Normal
+level-maximum = Maximum
+password = Password
+password-none = No password
+hide-names = Encrypt file names too
+name-empty = Give the archive a name
+name-slash = A name cannot contain "/"
+name-taken = "{$name}" already exists here
+packing-title = Packing
+packing = Packing "{$archive}"
+pack-failed = The archive was not created

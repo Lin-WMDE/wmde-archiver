@@ -6,12 +6,15 @@
 //!
 //! Everything here blocks. The window runs it on a worker thread and watches a `Control`.
 
+pub mod create;
 pub mod disk;
 pub mod extract;
 pub mod format;
 pub mod libarchive;
 pub mod names;
+pub mod rar;
 pub mod sevenzip;
+mod tool;
 #[cfg(test)]
 mod tests;
 

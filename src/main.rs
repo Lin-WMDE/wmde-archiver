@@ -51,18 +51,15 @@ fn main() -> ExitCode {
             }
             app::run(app::Flags::Browse(archives.pop()))
         }
-        cli::Mode::ExtractHere(archives) => app::run(app::Flags::Job(progress::Job::new(
+        cli::Mode::ExtractHere(archives) => app::run(app::Flags::Job(progress::Job::unpack(
             archives,
             progress::Destination::Beside,
         ))),
-        cli::Mode::ExtractTo { dest, archives } => app::run(app::Flags::Job(progress::Job::new(
+        cli::Mode::ExtractTo { dest, archives } => app::run(app::Flags::Job(progress::Job::unpack(
             archives,
             dest.map_or(progress::Destination::Ask, progress::Destination::Folder),
         ))),
-        cli::Mode::Compress(_) => {
-            eprintln!("wmde-archiver: this mode is not available yet");
-            return ExitCode::FAILURE;
-        }
+        cli::Mode::Compress(sources) => app::run(app::Flags::Job(progress::Job::pack(sources))),
     };
 
     match result {

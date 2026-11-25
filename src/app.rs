@@ -19,8 +19,12 @@ use cosmic::widget;
 use crate::engine::Error;
 use crate::engine::extract::{Outcome, Resolution};
 use crate::fl;
-use crate::progress::{self, Destination, Event, Job, PROGRESS_APP_ID, PROGRESS_WINDOW, Phase};
+use crate::progress::{self, Event, Job, PROGRESS_APP_ID, Phase};
 use crate::unity;
+
+/// The archive window's app id: the basename of `res/fun.wmde.Archiver.desktop` and its
+/// `Icon=`, and the name the settings are kept under.
+pub const APP_ID: &str = "fun.wmde.Archiver";
 
 /// The commands on the strip, in the order they stand there.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -73,6 +77,12 @@ pub enum Message {
     PasswordCancel,
     Conflict(Resolution),
     ConflictForAll(bool),
+    FormName(String),
+    FormFormat(usize),
+    FormLevel(usize),
+    FormPassword(String),
+    FormHideNames(bool),
+    FormCreate,
     Cancel,
     Close,
     WindowDrag(window::Id),
@@ -103,14 +113,18 @@ impl App {
         if self.progress_window.is_some() {
             return Task::none();
         }
-        let mut settings = PROGRESS_WINDOW.settings(PROGRESS_APP_ID);
+        let Some(job) = &self.job else {
+            return Task::none();
+        };
+        let (preset, title) = (job.preset(), job.window_title());
+        let mut settings = preset.settings(PROGRESS_APP_ID);
         // Without this the toolkit closes the window by itself on a close request and only
         // tells afterwards, too late to stop the worker first.
         settings.exit_on_close_request = false;
         let (id, open) = window::open(settings);
         self.progress_window = Some(id);
         // The title the compositor shows is read once, when the window opens.
-        let _ = self.set_window_title(fl!("progress-title"), id);
+        let _ = self.set_window_title(title, id);
         open.map(|_| cosmic::action::none())
     }
 
@@ -120,6 +134,7 @@ impl App {
         let open = self.open_progress();
         let focus = match self.job.as_ref().map(|job| &job.phase) {
             Some(Phase::Password { .. }) => widget::text_input::focus(progress::password_id()),
+            Some(Phase::Form) => widget::text_input::focus(progress::name_id()),
             _ => Task::none(),
         };
         Task::batch([open, focus])
@@ -164,6 +179,20 @@ impl App {
         }
         job.phase = Phase::Finished;
         self.ask()
+    }
+
+    fn packed(&mut self, result: &Arc<Result<(), Error>>) -> Task<Message> {
+        let Some(job) = self.job.as_mut() else {
+            return Task::none();
+        };
+        match result.as_ref() {
+            Ok(()) | Err(Error::Cancelled) => self.quit(),
+            Err(error) => {
+                job.record(progress::describe(error), Vec::new());
+                job.phase = Phase::Finished;
+                self.ask()
+            }
+        }
     }
 
     fn finished(&mut self, result: &Arc<Result<Outcome, Error>>) -> Task<Message> {
@@ -233,7 +262,7 @@ impl cosmic::Application for App {
     /// Matches the basename of `res/fun.wmde.Archiver.desktop` and its `Icon=`: the toolkit
     /// hands this out as the Wayland app id, and that is the only thing tying the running
     /// window to its entry and icon.
-    const APP_ID: &'static str = "fun.wmde.Archiver";
+    const APP_ID: &'static str = APP_ID;
 
     fn core(&self) -> &Core {
         &self.core
@@ -265,9 +294,16 @@ impl cosmic::Application for App {
                 app.unity = Some(unity::spawn());
                 let task = match job.phase {
                     Phase::Choosing => ask_folder(),
+                    Phase::Form => Task::none(),
                     _ => job.start(),
                 };
+                let form = matches!(job.phase, Phase::Form);
                 app.job = Some(job);
+                if form {
+                    // The form is the first thing a packing job shows; nothing to wait for.
+                    let ask = app.ask();
+                    return (app, Task::batch([task, ask]));
+                }
                 task
             }
         };
@@ -306,7 +342,7 @@ impl cosmic::Application for App {
                 };
                 return match folder {
                     Some(folder) => {
-                        job.destination = Destination::Folder(folder);
+                        job.set_destination(folder);
                         job.start()
                     }
                     None => self.quit(),
@@ -322,7 +358,43 @@ impl cosmic::Application for App {
                     return self.ask();
                 }
             }
-            Message::Worker(Event::Done(result)) => return self.finished(&result),
+            Message::Worker(Event::Unpacked(result)) => return self.finished(&result),
+            Message::Worker(Event::Packed(result)) => return self.packed(&result),
+            Message::FormName(name) => {
+                if let Some(form) = self.job.as_mut().and_then(Job::form_mut) {
+                    form.name = name;
+                    form.error = None;
+                }
+            }
+            Message::FormFormat(format) => {
+                if let Some(form) = self.job.as_mut().and_then(Job::form_mut) {
+                    form.format = format;
+                    form.error = None;
+                }
+            }
+            Message::FormLevel(level) => {
+                if let Some(form) = self.job.as_mut().and_then(Job::form_mut) {
+                    form.level = level;
+                }
+            }
+            Message::FormPassword(password) => {
+                if let Some(form) = self.job.as_mut().and_then(Job::form_mut) {
+                    form.password = password;
+                }
+            }
+            Message::FormHideNames(hide) => {
+                if let Some(form) = self.job.as_mut().and_then(Job::form_mut) {
+                    form.hide_names = hide;
+                }
+            }
+            Message::FormCreate => {
+                if let Some(job) = self.job.as_mut()
+                    && matches!(job.phase, Phase::Form)
+                    && let Some(task) = job.submit()
+                {
+                    return task;
+                }
+            }
             Message::PasswordInput(text) => {
                 if let Some(Phase::Password { input, .. }) = self.job.as_mut().map(|job| &mut job.phase) {
                     *input = text;
@@ -396,7 +468,7 @@ impl cosmic::Application for App {
     fn view_window(&self, id: window::Id) -> Element<'_, Self::Message> {
         match &self.job {
             Some(job) if self.progress_window == Some(id) => {
-                progress::frame(&self.core, id, job.header_title(), job.view())
+                progress::frame(&self.core, id, job.preset(), job.header_title(), job.view())
             }
             _ => widget::space::horizontal().into(),
         }

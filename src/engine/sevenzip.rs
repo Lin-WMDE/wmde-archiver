@@ -9,12 +9,12 @@
 //! rather than waiting on a prompt nobody sees.
 
 use std::ffi::OsString;
-use std::io::{Read, Write};
-use std::path::Path;
-use std::process::{Child, Command, Stdio};
-use std::thread;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
 
+use super::create::Level;
+use super::tool::{self, Run};
 use super::{Backend, Control, Entry, Error, Kind, Listing, names};
 
 const PROGRAM: &str = "7z";
@@ -25,103 +25,9 @@ fn command() -> Command {
     command
 }
 
-/// What a finished run left behind.
-struct Run {
-    code: Option<i32>,
-    stdout: Vec<u8>,
-    stderr: String,
-}
-
-/// Runs `command`, feeding the password, reporting percentages to `control` when `progress`
-/// is set, and killing the program as soon as `control` is cancelled.
-fn run(mut command: Command, password: Option<&str>, control: Option<&Control>, progress: bool) -> Result<Run, Error> {
-    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            Error::Tool("the 7z program is not installed".into())
-        } else {
-            Error::Io(error)
-        }
-    })?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        let line = format!("{}\n", password.unwrap_or(""));
-        // A program that never asks closes its end; that is not an error here.
-        let _ = stdin.write_all(line.as_bytes());
-    }
-
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let (code, stdout, stderr) = thread::scope(|scope| {
-        let stderr = scope.spawn(move || read_all(stderr));
-        let stdout = scope.spawn(move || match (progress, control) {
-            (true, Some(control)) => {
-                control.set_total(100);
-                read_percent(stdout, control);
-                Vec::new()
-            }
-            _ => read_all(stdout),
-        });
-        let code = wait(&mut child, control);
-        (
-            code,
-            stdout.join().unwrap_or_default(),
-            stderr.join().unwrap_or_default(),
-        )
-    });
-    let code = code?;
-    let stderr = String::from_utf8_lossy(&stderr).into_owned();
-    if control.is_some_and(Control::is_cancelled) {
-        return Err(Error::Cancelled);
-    }
-    Ok(Run { code, stdout, stderr })
-}
-
-fn read_all(stream: Option<impl Read>) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    if let Some(mut stream) = stream {
-        let _ = stream.read_to_end(&mut bytes);
-    }
-    bytes
-}
-
-/// Follows `-bsp1` output - percentages redrawn in place with backspaces - into `control`.
-fn read_percent(stream: Option<impl Read>, control: &Control) {
-    let Some(mut stream) = stream else {
-        return;
-    };
-    let mut number = None::<u64>;
-    let mut buffer = [0u8; 4096];
-    while let Ok(n) = stream.read(&mut buffer) {
-        if n == 0 {
-            break;
-        }
-        for &byte in &buffer[..n] {
-            match byte {
-                b'0'..=b'9' => number = Some(number.unwrap_or(0) * 10 + u64::from(byte - b'0')),
-                b'%' => {
-                    if let Some(percent) = number.take() {
-                        control.set_done(percent.min(100));
-                    }
-                }
-                _ => number = None,
-            }
-        }
-    }
-}
-
-fn wait(child: &mut Child, control: Option<&Control>) -> Result<Option<i32>, Error> {
-    loop {
-        if let Some(status) = child.try_wait()? {
-            return Ok(status.code());
-        }
-        if control.is_some_and(Control::is_cancelled) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Ok(None);
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
+/// Runs 7z with the password, or an empty line, on its standard input.
+fn run(command: Command, password: Option<&str>, control: Option<&Control>, progress: bool) -> Result<Run, Error> {
+    tool::run(command, &format!("{}\n", password.unwrap_or("")), control, progress)
 }
 
 /// Turns what 7z said into an error, or `None` when the run counts as a success: exit 0,
@@ -283,6 +189,54 @@ pub fn test(path: &Path, password: Option<&str>, control: &Control) -> Result<()
     command.args(["t", "-bso0", "-bsp1", "--"]).arg(path);
     let run = run(command, password, Some(control), true)?;
     judge(&run, password).map_or(Ok(()), Err)
+}
+
+/// Packs `sources` into a new 7z archive at `target`. Each source goes in under its own
+/// name: 7z keeps only the last component of a path it is given.
+pub fn create(
+    sources: &[PathBuf],
+    target: &Path,
+    level: Level,
+    password: Option<&str>,
+    hide_names: bool,
+    control: &Control,
+) -> Result<(), Error> {
+    let mut command = command();
+    command
+        .args(["a", "-t7z", "-bso0", "-bsp1", "-snl", "-spd"])
+        .arg(format!(
+            "-mx={}",
+            match level {
+                Level::Store => 0,
+                Level::Fast => 1,
+                Level::Normal => 5,
+                Level::Maximum => 9,
+            }
+        ));
+    if password.is_some() {
+        // A bare -p makes 7z read the password from standard input.
+        command.arg("-p");
+        if hide_names {
+            command.arg("-mhe=on");
+        }
+    }
+    command.arg("--").arg(target).args(sources);
+    let run = run(command, password, Some(control), true)?;
+    strict(&run, password)
+}
+
+/// Like `judge`, but a warning fails too: when packing, a warning means a file that could not
+/// be read and is missing from the archive.
+pub(super) fn strict(run: &Run, password: Option<&str>) -> Result<(), Error> {
+    if run.code == Some(1) {
+        let warning = run
+            .stderr
+            .lines()
+            .find(|line| line.starts_with("WARNING"))
+            .unwrap_or(run.stderr.trim());
+        return Err(Error::Tool(warning.to_owned()));
+    }
+    judge(run, password).map_or(Ok(()), Err)
 }
 
 /// Whether the 7z program is installed. The package depends on it, so `false` means a
