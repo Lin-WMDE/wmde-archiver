@@ -1,0 +1,404 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! The engine against real archives, written here with libarchive (and the 7z program where
+//! it is installed): the round trip, and every kind of archive built to escape its folder.
+
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Once;
+use std::time::SystemTime;
+
+use super::extract::{self, Ask, KeepBoth, Request, Resolution};
+use super::libarchive::write::{Compressor, Container, Writer};
+use super::{CodePage, Control, Error, Kind};
+
+/// What `main` does first: entry names convert through the C library only in a UTF-8 locale.
+fn locale() {
+    static ONCE: Once = Once::new();
+    // SAFETY: once per process, with a valid C string.
+    ONCE.call_once(|| unsafe {
+        libc::setlocale(libc::LC_CTYPE, c"C.UTF-8".as_ptr());
+    });
+}
+
+/// A folder of its own per test, removed afterwards.
+struct Temp(PathBuf);
+
+impl Temp {
+    fn new(name: &str) -> Self {
+        locale();
+        let path = std::env::temp_dir().join(format!(
+            "wmde-archiver-test-{name}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        Temp(path)
+    }
+
+    fn join(&self, rel: &str) -> PathBuf {
+        self.0.join(rel)
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// One thing to put into a test archive.
+enum Item<'a> {
+    Dir(&'a str),
+    File(&'a str, &'a [u8], u32),
+    Link(&'a str, &'a str),
+}
+
+fn write(path: &Path, container: Container, compressor: Compressor, options: &str, password: Option<&str>, items: &[Item]) {
+    let control = Control::default();
+    let mut writer = Writer::create(path, container, compressor, options, password).unwrap();
+    for item in items {
+        match *item {
+            Item::Dir(name) => writer.dir(name, 0o755, None).unwrap(),
+            Item::File(name, data, perm) => writer
+                .file(name, perm, None, data.len() as u64, &mut &data[..], &control, |_| {})
+                .unwrap(),
+            Item::Link(name, target) => writer.symlink(name, target, None).unwrap(),
+        }
+    }
+    writer.close().unwrap();
+}
+
+fn unpack(archive: &Path, destination: &Path, password: Option<&str>, smart: bool) -> Result<extract::Outcome, Error> {
+    let request = Request {
+        archive: archive.to_path_buf(),
+        destination: destination.to_path_buf(),
+        password: password.map(str::to_owned),
+        smart,
+        ..Request::default()
+    };
+    extract::extract(&request, &Control::default(), &KeepBoth)
+}
+
+/// Every path under `root`, relative and sorted, folders marked with a trailing slash.
+fn tree(root: &Path) -> Vec<String> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
+        for item in fs::read_dir(dir).unwrap() {
+            let path = item.unwrap().path();
+            let rel = path.strip_prefix(root).unwrap().to_string_lossy().into_owned();
+            let meta = fs::symlink_metadata(&path).unwrap();
+            if meta.file_type().is_dir() {
+                out.push(format!("{rel}/"));
+                walk(root, &path, out);
+            } else {
+                out.push(rel);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out);
+    out.sort();
+    out
+}
+
+#[test]
+fn zip_round_trip() {
+    let temp = Temp::new("zip");
+    let archive = temp.join("photos.zip");
+    write(&archive, Container::Zip, Compressor::None, "", None, &[
+        Item::Dir("summer"),
+        Item::File("summer/sea.txt", b"blue", 0o644),
+        Item::File("notes.txt", b"hello", 0o600),
+        Item::Link("summer/latest", "sea.txt"),
+    ]);
+
+    let listing = super::list(&archive, None, None).unwrap();
+    let paths: Vec<_> = listing.entries.iter().filter_map(|e| e.path.clone()).collect();
+    assert_eq!(paths, ["summer", "summer/sea.txt", "notes.txt", "summer/latest"]);
+    assert_eq!(listing.entries[0].kind, Kind::Dir);
+    assert_eq!(listing.entries[3].kind, Kind::Symlink(Some("sea.txt".into())));
+    assert_eq!(listing.code_page, None);
+
+    // Two items at the top: they go into a folder named after the archive.
+    let out = temp.join("out");
+    let outcome = unpack(&archive, &out, None, true).unwrap();
+    assert_eq!(outcome.placed, [out.join("photos")]);
+    assert!(outcome.skipped.is_empty());
+    assert_eq!(tree(&out), ["photos/", "photos/notes.txt", "photos/summer/", "photos/summer/latest", "photos/summer/sea.txt"]);
+    assert_eq!(fs::read(out.join("photos/summer/latest")).unwrap(), b"blue");
+    assert_eq!(fs::metadata(out.join("photos/notes.txt")).unwrap().permissions().mode() & 0o777, 0o600);
+}
+
+#[test]
+fn nothing_leaves_the_destination() {
+    let temp = Temp::new("escape");
+    let archive = temp.join("evil.tar.gz");
+    write(&archive, Container::Tar, Compressor::Gzip, "", None, &[
+        Item::File("../evil.txt", b"x", 0o644),
+        Item::File("ok/../../evil2.txt", b"x", 0o644),
+        Item::File("/abs.txt", b"rooted", 0o644),
+        Item::File("ok/file.txt", b"fine", 0o644),
+        Item::Link("ok/passwd", "/etc/passwd"),
+        Item::Link("ok/up", "../../outside"),
+        Item::Link("ok/near", "file.txt"),
+        // The classic: a link to outside, then a file written through it.
+        Item::Link("esc", ".."),
+        Item::File("esc/pwned.txt", b"x", 0o644),
+        Item::File("suid", b"x", 0o4755),
+    ]);
+
+    let out = temp.join("out");
+    let outcome = unpack(&archive, &out, None, false).unwrap();
+    assert_eq!(tree(&out), ["abs.txt", "esc/", "esc/pwned.txt", "ok/", "ok/file.txt", "ok/near", "suid"]);
+    assert!(!temp.join("evil.txt").exists());
+    assert!(!temp.join("evil2.txt").exists());
+    assert!(!temp.join("pwned.txt").exists());
+    let mut skipped = outcome.skipped.clone();
+    skipped.sort();
+    assert_eq!(skipped, ["../evil.txt", "esc", "ok/../../evil2.txt", "ok/passwd", "ok/up"]);
+    assert_eq!(fs::metadata(out.join("suid")).unwrap().permissions().mode() & 0o7777, 0o755);
+    // Nothing of the staging folder is left behind.
+    assert!(fs::read_dir(&out).unwrap().all(|item| !item.unwrap().file_name().to_string_lossy().starts_with(".wmde-archiver")));
+}
+
+#[test]
+fn explorer_zip_names_come_out_right() {
+    let temp = Temp::new("cp866");
+    let archive = temp.join("звіти.zip");
+    write(&archive, Container::Zip, Compressor::None, "zip:hdrcharset=CP866", None, &[
+        Item::File("Протокол за грудень.txt", b"1", 0o644),
+        Item::File("Фото/весна.jpg", b"2", 0o644),
+    ]);
+
+    let listing = super::list(&archive, None, None).unwrap();
+    assert_eq!(listing.code_page, Some(CodePage::Cp866));
+    let paths: Vec<_> = listing.entries.iter().filter_map(|e| e.path.clone()).collect();
+    assert_eq!(paths, ["Протокол за грудень.txt", "Фото/весна.jpg"]);
+
+    let out = temp.join("out");
+    unpack(&archive, &out, None, false).unwrap();
+    assert_eq!(tree(&out), ["Протокол за грудень.txt", "Фото/", "Фото/весна.jpg"]);
+}
+
+#[test]
+fn zip_passwords() {
+    let temp = Temp::new("aes");
+    let archive = temp.join("secret.zip");
+    write(&archive, Container::Zip, Compressor::None, "", Some("пароль"), &[Item::File("a.txt", b"data", 0o644)]);
+
+    let listing = super::list(&archive, None, None).unwrap();
+    assert!(listing.entries[0].encrypted);
+    assert!(matches!(unpack(&archive, &temp.join("o1"), None, false), Err(Error::PasswordRequired)));
+    assert!(matches!(unpack(&archive, &temp.join("o2"), Some("wrong"), false), Err(Error::WrongPassword)));
+    unpack(&archive, &temp.join("o3"), Some("пароль"), false).unwrap();
+    assert_eq!(fs::read(temp.join("o3/a.txt")).unwrap(), b"data");
+    // A failed unpack leaves nothing behind but the folder it was pointed at.
+    assert_eq!(tree(&temp.join("o1")), Vec::<String>::new());
+}
+
+#[test]
+fn clashes_keep_both_and_folders_merge() {
+    let temp = Temp::new("clash");
+    let archive = temp.join("set.tar");
+    write(&archive, Container::Tar, Compressor::None, "", None, &[
+        Item::Dir("set"),
+        Item::File("set/a.txt", b"new", 0o644),
+        Item::File("set/b.txt", b"b", 0o644),
+    ]);
+    let out = temp.join("out");
+    fs::create_dir_all(out.join("set")).unwrap();
+    fs::write(out.join("set/a.txt"), b"old").unwrap();
+
+    // One folder at the top: placed as is, merged with the one already there.
+    let outcome = unpack(&archive, &out, None, true).unwrap();
+    assert_eq!(outcome.placed, [out.join("set")]);
+    assert_eq!(tree(&out), ["set/", "set/a (2).txt", "set/a.txt", "set/b.txt"]);
+    assert_eq!(fs::read(out.join("set/a.txt")).unwrap(), b"old");
+    assert_eq!(fs::read(out.join("set/a (2).txt")).unwrap(), b"new");
+}
+
+#[test]
+fn replace_and_skip_follow_the_answer() {
+    struct Always(Resolution);
+    impl Ask for Always {
+        fn conflict(&self, _: &Path) -> Option<(Resolution, bool)> {
+            Some((self.0, false))
+        }
+    }
+    struct Refuse;
+    impl Ask for Refuse {
+        fn conflict(&self, _: &Path) -> Option<(Resolution, bool)> {
+            None
+        }
+    }
+
+    let temp = Temp::new("answer");
+    let archive = temp.join("one.tar");
+    write(&archive, Container::Tar, Compressor::None, "", None, &[Item::File("a.txt", b"new", 0o644)]);
+    let out = temp.join("out");
+    fs::create_dir_all(&out).unwrap();
+    let request = Request {
+        archive: archive.clone(),
+        destination: out.clone(),
+        ..Request::default()
+    };
+
+    fs::write(out.join("a.txt"), b"old").unwrap();
+    extract::extract(&request, &Control::default(), &Always(Resolution::Skip)).unwrap();
+    assert_eq!(fs::read(out.join("a.txt")).unwrap(), b"old");
+
+    extract::extract(&request, &Control::default(), &Always(Resolution::Replace)).unwrap();
+    assert_eq!(fs::read(out.join("a.txt")).unwrap(), b"new");
+
+    assert!(matches!(extract::extract(&request, &Control::default(), &Refuse), Err(Error::Cancelled)));
+    assert_eq!(tree(&out), ["a.txt"]);
+}
+
+#[test]
+fn a_selection_from_inside_a_folder() {
+    let temp = Temp::new("select");
+    let archive = temp.join("docs.zip");
+    write(&archive, Container::Zip, Compressor::None, "", None, &[
+        Item::File("docs/2026/report.txt", b"r", 0o644),
+        Item::File("docs/2026/plan.txt", b"p", 0o644),
+        Item::File("docs/top.txt", b"t", 0o644),
+        Item::File("other.txt", b"o", 0o644),
+    ]);
+    let out = temp.join("out");
+    let request = Request {
+        archive,
+        destination: out.clone(),
+        selection: vec!["docs/2026".into(), "docs/top.txt".into()],
+        base: "docs".into(),
+        ..Request::default()
+    };
+    extract::extract(&request, &Control::default(), &KeepBoth).unwrap();
+    assert_eq!(tree(&out), ["2026/", "2026/plan.txt", "2026/report.txt", "top.txt"]);
+}
+
+#[test]
+fn compressed_tars_and_tests() {
+    let temp = Temp::new("filters");
+    for (name, compressor) in [
+        ("a.tar.gz", Compressor::Gzip),
+        ("a.tar.xz", Compressor::Xz),
+        ("a.tar.zst", Compressor::Zstd),
+        ("a.tar.bz2", Compressor::Bzip2),
+    ] {
+        let archive = temp.join(name);
+        write(&archive, Container::Tar, compressor, "", None, &[Item::File("f.txt", b"payload", 0o644)]);
+        extract::test(&archive, None, &Control::default()).unwrap();
+        let out = temp.join(&format!("out-{name}"));
+        unpack(&archive, &out, None, true).unwrap();
+        assert_eq!(fs::read(out.join("f.txt")).unwrap(), b"payload");
+    }
+}
+
+#[test]
+fn damaged_and_foreign_files_are_told_apart() {
+    let temp = Temp::new("bad");
+    let text = temp.join("readme.txt");
+    fs::write(&text, b"just text, not an archive").unwrap();
+    assert!(matches!(super::list(&text, None, None), Err(Error::Unsupported)));
+
+    let archive = temp.join("cut.tar.gz");
+    let big: Vec<u8> = (0..200_000u32).map(|n| (n.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+    write(&archive, Container::Tar, Compressor::Gzip, "", None, &[Item::File("big.bin", &big, 0o644)]);
+    let bytes = fs::read(&archive).unwrap();
+    fs::write(&archive, &bytes[..bytes.len() / 2]).unwrap();
+    assert!(extract::test(&archive, None, &Control::default()).is_err());
+}
+
+#[test]
+fn a_lone_gzip_is_one_file() {
+    let temp = Temp::new("bare");
+    let plain = temp.join("notes.txt");
+    fs::write(&plain, b"lines").unwrap();
+    let Ok(status) = Command::new("gzip").arg("-k").arg(&plain).status() else {
+        eprintln!("gzip is not installed; skipping");
+        return;
+    };
+    assert!(status.success());
+    let listing = super::list(&temp.join("notes.txt.gz"), None, None).unwrap();
+    assert_eq!(listing.entries.len(), 1);
+    assert_eq!(listing.entries[0].path.as_deref(), Some("notes.txt"));
+    let out = temp.join("out");
+    unpack(&temp.join("notes.txt.gz"), &out, None, true).unwrap();
+    assert_eq!(fs::read(out.join("notes.txt")).unwrap(), b"lines");
+}
+
+/// The 7z program: `None` where it is not installed, and the test skips.
+fn seven_zip() -> Option<()> {
+    if super::sevenzip::available() {
+        Some(())
+    } else {
+        eprintln!("the 7z program is not installed; skipping");
+        None
+    }
+}
+
+fn seven_zip_create(dir: &Path, archive: &Path, password: Option<&str>, items: &[&str]) {
+    let mut command = Command::new("7z");
+    command.current_dir(dir).args(["a", "-bso0", "-bsp0", "-snl"]);
+    if password.is_some() {
+        command.args(["-p", "-mhe=on"]);
+    }
+    command.arg(archive).args(items).stdin(std::process::Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    if let Some(password) = password {
+        writeln!(child.stdin.take().unwrap(), "{password}").unwrap();
+    }
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn seven_zip_round_trip() {
+    if seven_zip().is_none() {
+        return;
+    }
+    let temp = Temp::new("7z");
+    let src = temp.join("src");
+    fs::create_dir_all(src.join("docs/2026")).unwrap();
+    fs::write(src.join("docs/2026/report.txt"), b"r").unwrap();
+    fs::write(src.join("docs/a*b.txt"), b"star").unwrap();
+    std::os::unix::fs::symlink("2026/report.txt", src.join("docs/near")).unwrap();
+    let archive = temp.join("docs.7z");
+    seven_zip_create(&src, &archive, None, &["docs"]);
+
+    let listing = super::list(&archive, None, None).unwrap();
+    assert_eq!(listing.backend, super::Backend::SevenZip);
+    let mut paths: Vec<_> = listing.entries.iter().filter_map(|e| e.path.clone()).collect();
+    paths.sort();
+    assert_eq!(paths, ["docs", "docs/2026", "docs/2026/report.txt", "docs/a*b.txt", "docs/near"]);
+
+    let out = temp.join("out");
+    unpack(&archive, &out, None, true).unwrap();
+    assert_eq!(tree(&out), ["docs/", "docs/2026/", "docs/2026/report.txt", "docs/a*b.txt", "docs/near"]);
+    assert_eq!(fs::read(out.join("docs/near")).unwrap(), b"r");
+    extract::test(&archive, None, &Control::default()).unwrap();
+}
+
+#[test]
+fn seven_zip_passwords_go_through_stdin() {
+    if seven_zip().is_none() {
+        return;
+    }
+    let temp = Temp::new("7zaes");
+    fs::write(temp.join("a.txt"), b"secret data").unwrap();
+    let archive = temp.join("locked.7z");
+    seven_zip_create(&temp.0, &archive, Some("пароль"), &["a.txt"]);
+
+    // The names are encrypted too: even the listing needs the password.
+    assert!(matches!(super::list(&archive, None, None), Err(Error::PasswordRequired)));
+    assert!(matches!(super::list(&archive, Some("wrong"), None), Err(Error::WrongPassword)));
+    assert_eq!(super::list(&archive, Some("пароль"), None).unwrap().entries.len(), 1);
+    assert!(matches!(unpack(&archive, &temp.join("o1"), None, false), Err(Error::PasswordRequired)));
+    unpack(&archive, &temp.join("o2"), Some("пароль"), false).unwrap();
+    assert_eq!(fs::read(temp.join("o2/a.txt")).unwrap(), b"secret data");
+}

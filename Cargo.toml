@@ -9,6 +9,9 @@ license = "GPL-3.0-only"
 # setlocale(3): libarchive converts entry names through the C library's charset machinery,
 # and a Rust program starts in the "C" locale, where every non-ASCII name is unconvertible.
 libc = "0.2"
+# CP866 and CP1251 for zip names written without the UTF-8 flag; the same crate wmde-edit
+# reads text files with.
+encoding_rs = "0.8"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
