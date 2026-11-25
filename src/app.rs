@@ -123,6 +123,10 @@ pub struct App {
     deleting: Option<Vec<String>>,
     /// The information dialog is open.
     info: bool,
+    /// A file or folder chooser of the archive window is open. The portal opens every request
+    /// in a window of its own, tied to no parent, so the window holds back its commands
+    /// itself until the answer comes: one chooser at a time.
+    choosing: bool,
     key_binds: HashMap<KeyBind, Action>,
     about: About,
 }
@@ -292,12 +296,21 @@ impl App {
         }
     }
 
-    /// Starts a change of the archive shown.
+    /// Adds files to the open folder of the archive shown.
+    fn add(&mut self, files: Vec<PathBuf>) -> Task<Message> {
+        let into = self.browser.as_ref().map(|browser| browser.folder.clone()).unwrap_or_default();
+        if files.is_empty() {
+            return Task::none();
+        }
+        self.change(Change::Add { sources: files, into })
+    }
+
+    /// Starts a change of the archive shown; nothing while a job runs or a chooser is open.
     fn change(&mut self, change: Change) -> Task<Message> {
         let Some(browser) = &self.browser else {
             return Task::none();
         };
-        if !browser.is_ready() || !browser.editable() || self.job.is_some() {
+        if !browser.is_ready() || !browser.editable() || self.job.is_some() || self.choosing {
             return Task::none();
         }
         let ask_first = browser.password.is_none() && browser.any_encrypted();
@@ -439,9 +452,18 @@ impl App {
         }
     }
 
+    /// Opens a chooser unless one is open already.
+    fn choose(&mut self, chooser: Task<Message>) -> Task<Message> {
+        if self.choosing {
+            return Task::none();
+        }
+        self.choosing = true;
+        chooser
+    }
+
     /// What the commands can act on right now.
     fn menu_state(&self) -> menu::State {
-        let idle = self.job.is_none();
+        let idle = self.job.is_none() && !self.choosing;
         let Some(browser) = &self.browser else {
             return menu::State {
                 idle,
@@ -462,7 +484,7 @@ impl App {
     fn menu_action(&mut self, action: Action) -> Task<Message> {
         let state = self.menu_state();
         match action {
-            Action::OpenArchive if state.idle => return ask_archive(),
+            Action::OpenArchive if state.idle => return self.choose(ask_archive()),
             Action::Close => {
                 if let Some(id) = self.core.main_window_id() {
                     return window::close(id);
@@ -499,7 +521,8 @@ impl App {
                     selection,
                     base: browser.folder.clone(),
                 });
-                return ask_folder(browser.archive.parent().map(Path::to_path_buf));
+                let start = browser.archive.parent().map(Path::to_path_buf);
+                return self.choose(ask_folder(start));
             }
             Action::Test if state.ready => {
                 if let Some(browser) = &self.browser {
@@ -507,7 +530,7 @@ impl App {
                     return self.start_job(job);
                 }
             }
-            Action::Add if state.editable => return ask_files(),
+            Action::Add if state.editable => return self.choose(ask_files()),
             Action::SelectAll if state.ready => {
                 if let Some(browser) = self.browser.as_mut() {
                     browser.select_all();
@@ -567,7 +590,7 @@ impl App {
             widget::column::with_children([
                 widget::text::body(fl!("no-archive")).into(),
                 widget::button::standard(fl!("open-archive"))
-                    .on_press(Message::OpenArchive)
+                    .on_press_maybe((!self.choosing).then_some(Message::OpenArchive))
                     .into(),
             ])
             .spacing(spacing.space_s)
@@ -609,6 +632,7 @@ impl cosmic::Application for App {
             pending: None,
             deleting: None,
             info: false,
+            choosing: false,
             key_binds: menu::key_binds(),
             about: About::default()
                 .name(fl!("app-title"))
@@ -677,6 +701,7 @@ impl cosmic::Application for App {
                 }
             }
             Message::FolderChosen(folder) => {
+                self.choosing = false;
                 if let Some(job) = self.job.as_mut()
                     && matches!(job.phase, Phase::Choosing)
                 {
@@ -701,15 +726,16 @@ impl cosmic::Application for App {
                     return self.start_job(job);
                 }
             }
-            Message::OpenArchive => return ask_archive(),
+            Message::OpenArchive => return self.choose(ask_archive()),
             Message::ArchiveChosen(Some(archive)) => {
+                self.choosing = false;
                 self.info = false;
                 let mut browser = Browser::new(archive);
                 let load = browser.load();
                 self.browser = Some(browser);
                 return Task::batch([self.retitle(), load]);
             }
-            Message::ArchiveChosen(None) => {}
+            Message::ArchiveChosen(None) => self.choosing = false,
             Message::Listed(result) => {
                 if let Some(browser) = self.browser.as_mut() {
                     browser.listed(&result);
@@ -718,12 +744,11 @@ impl cosmic::Application for App {
                     }
                 }
             }
-            Message::AddFiles(files) | Message::Dropped(files) => {
-                let into = self.browser.as_ref().map(|browser| browser.folder.clone()).unwrap_or_default();
-                if !files.is_empty() {
-                    return self.change(Change::Add { sources: files, into });
-                }
+            Message::AddFiles(files) => {
+                self.choosing = false;
+                return self.add(files);
             }
+            Message::Dropped(files) => return self.add(files),
             Message::DeleteConfirm => {
                 if let Some(names) = self.deleting.take() {
                     return self.change(Change::Delete { names });
@@ -824,13 +849,19 @@ impl cosmic::Application for App {
                 }
             }
             Message::FormBrowse => {
-                if let Some(form) = self.job.as_mut().and_then(Job::form_mut) {
+                if let Some(form) = self.job.as_mut().and_then(Job::form_mut)
+                    && !form.browsing
+                {
+                    form.browsing = true;
                     return ask_archive_folder(form.folder().to_path_buf());
                 }
             }
             Message::FormFolder(folder) => {
-                if let (Some(form), Some(folder)) = (self.job.as_mut().and_then(Job::form_mut), folder) {
-                    form.set_folder(folder);
+                if let Some(form) = self.job.as_mut().and_then(Job::form_mut) {
+                    form.browsing = false;
+                    if let Some(folder) = folder {
+                        form.set_folder(folder);
+                    }
                 }
             }
             Message::FormTest(test) => {
@@ -846,6 +877,7 @@ impl cosmic::Application for App {
             Message::FormCreate => {
                 if let Some(job) = self.job.as_mut()
                     && matches!(job.phase, Phase::Form)
+                    && !job.form_mut().is_some_and(|form| form.browsing)
                     && let Some(task) = job.submit()
                 {
                     return task;
@@ -986,12 +1018,15 @@ impl cosmic::Application for App {
 }
 
 /// The folder chooser, through the portal, starting in `start` when given.
+///
+/// Every chooser asks to be modal, which the WMDE portal does not honour yet: it gets no parent
+/// window to be modal to. `App::choosing` and `Form::browsing` keep it to one at a time.
 fn ask_folder(start: Option<PathBuf>) -> Task<Message> {
     cosmic::task::future(async move {
         let mut dialog = cosmic::dialog::file_chooser::open::Dialog::new()
             .title(fl!("choose-folder"))
             .accept_label(fl!("unpack-here"))
-            .modal(false);
+            .modal(true);
         if let Some(start) = start {
             dialog = dialog.directory(start);
         }
@@ -1010,7 +1045,7 @@ fn ask_archive_folder(start: PathBuf) -> Task<Message> {
         let chosen = cosmic::dialog::file_chooser::open::Dialog::new()
             .title(fl!("choose-archive-folder"))
             .accept_label(fl!("choose"))
-            .modal(false)
+            .modal(true)
             .directory(start)
             .open_folder()
             .await
@@ -1026,7 +1061,7 @@ fn ask_files() -> Task<Message> {
         let chosen = cosmic::dialog::file_chooser::open::Dialog::new()
             .title(fl!("add-files"))
             .accept_label(fl!("add"))
-            .modal(false)
+            .modal(true)
             .open_files()
             .await
             .map(|response| response.urls().iter().filter_map(|url| url.to_file_path().ok()).collect())
@@ -1040,7 +1075,7 @@ fn ask_archive() -> Task<Message> {
     cosmic::task::future(async move {
         let chosen = cosmic::dialog::file_chooser::open::Dialog::new()
             .title(fl!("open-archive"))
-            .modal(false)
+            .modal(true)
             .open_file()
             .await
             .ok()

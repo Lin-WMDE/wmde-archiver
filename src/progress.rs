@@ -118,6 +118,8 @@ pub struct Form {
     pub test: bool,
     /// Move the packed files to the trash once the archive is written (and tested).
     pub trash: bool,
+    /// The folder chooser of Browse is open: Browse and Create wait for it.
+    pub browsing: bool,
     pub error: Option<String>,
 }
 
@@ -162,6 +164,7 @@ impl Form {
             // Neither is remembered: losing the originals is never a default.
             test: false,
             trash: false,
+            browsing: false,
             error: None,
         }
     }
@@ -229,7 +232,9 @@ impl Form {
                 widget::text::caption(fl!("create-in", folder = self.folder.to_string_lossy()))
                     .width(Length::Fill)
                     .into(),
-                widget::button::standard(fl!("browse")).on_press(Message::FormBrowse).into(),
+                widget::button::standard(fl!("browse"))
+                    .on_press_maybe((!self.browsing).then_some(Message::FormBrowse))
+                    .into(),
             ])
             .spacing(spacing.space_xxs)
             .align_y(Alignment::Center),
@@ -276,7 +281,10 @@ impl Form {
         widget::dialog()
             .title(fl!("create-title"))
             .control(controls)
-            .primary_action(widget::button::suggested(fl!("create")).on_press(Message::FormCreate))
+            .primary_action(
+                widget::button::suggested(fl!("create"))
+                    .on_press_maybe((!self.browsing).then_some(Message::FormCreate)),
+            )
             .secondary_action(widget::button::standard(fl!("cancel")).on_press(Message::Close))
             .into()
     }
