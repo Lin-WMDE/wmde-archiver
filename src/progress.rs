@@ -41,7 +41,7 @@ pub const PROGRESS_APP_ID: &str = "fun.wmde.Archiver.progress";
 const RUNNING_SIZE: Size = Size::new(460.0, 200.0);
 const QUESTION_SIZE: Size = Size::new(500.0, 330.0);
 const REPORT_SIZE: Size = Size::new(520.0, 420.0);
-const FORM_SIZE: Size = Size::new(480.0, 700.0);
+const FORM_SIZE: Size = Size::new(480.0, 660.0);
 const MIN_SIZE: Size = Size::new(360.0, 170.0);
 
 /// How long a job runs before it is worth a window. Unpacking a small archive finishes well
