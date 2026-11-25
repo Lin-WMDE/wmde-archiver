@@ -35,14 +35,14 @@ use crate::fl;
 /// exception in wmde-comp.
 pub const PROGRESS_APP_ID: &str = "fun.wmde.Archiver.progress";
 
-/// Resizable, as the file manager's operations window is; no maximize, nothing to fill a
-/// screen with.
-const UNPACK_WINDOW: WindowPreset =
-    WindowPreset::utility(Size::new(460.0, 200.0), Size::new(360.0, 170.0));
-
-/// Packing opens on the form, which needs the room; the progress that follows it fits.
-const PACK_WINDOW: WindowPreset =
-    WindowPreset::utility(Size::new(460.0, 460.0), Size::new(360.0, 400.0));
+/// The window's size for what it shows: a progress bar needs little, a question needs its
+/// buttons in view, the form its six fields. Resizable, as the file manager's operations
+/// window is; no maximize, nothing to fill a screen with.
+const RUNNING_SIZE: Size = Size::new(460.0, 200.0);
+const QUESTION_SIZE: Size = Size::new(500.0, 330.0);
+const REPORT_SIZE: Size = Size::new(520.0, 420.0);
+const FORM_SIZE: Size = Size::new(480.0, 620.0);
+const MIN_SIZE: Size = Size::new(360.0, 170.0);
 
 /// How long a job runs before it is worth a window. Unpacking a small archive finishes well
 /// inside this, and nothing flashes on screen.
@@ -564,8 +564,18 @@ impl Job {
         });
     }
 
+    /// The size the window needs for the current phase.
+    pub fn size(&self) -> Size {
+        match self.phase {
+            Phase::Choosing | Phase::Running => RUNNING_SIZE,
+            Phase::Password { .. } | Phase::Conflict { .. } => QUESTION_SIZE,
+            Phase::Finished => REPORT_SIZE,
+            Phase::Form => FORM_SIZE,
+        }
+    }
+
     pub fn preset(&self) -> WindowPreset {
-        if self.is_pack() { PACK_WINDOW } else { UNPACK_WINDOW }
+        WindowPreset::utility(self.size(), MIN_SIZE)
     }
 
     /// The title the compositor shows, read once when the window opens.
@@ -685,9 +695,11 @@ impl Job {
             Work::Edit(_) => fl!("update-failed"),
             Work::Unpack { .. } => fl!("finished-title"),
         };
+        // Bounded, not filled: the dialog takes the height of what it holds, and a scrollable
+        // asked to fill that collapses to nothing.
         widget::dialog()
             .title(title)
-            .control(widget::scrollable(lines).height(Length::Fill))
+            .control(widget::container(widget::scrollable(lines)).max_height(220.0))
             .primary_action(widget::button::standard(fl!("close")).on_press(Message::Close))
             .into()
     }

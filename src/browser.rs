@@ -301,6 +301,9 @@ pub struct Browser {
     /// The folder shown, as a path inside the archive; empty for the top.
     pub folder: String,
     pub table: table::MultiSelectModel<Row, Column>,
+    /// The columns shown: the packed size only when the format reports it (libarchive does
+    /// not, the 7z program does).
+    columns: Vec<Column>,
     /// Bumped on every rebuild: a click carries the number of the table it was made on, and
     /// a click from an older table names a row that may now be another.
     pub generation: u64,
@@ -322,6 +325,7 @@ impl Browser {
             tree: Tree::default(),
             folder: String::new(),
             table: table::Model::new(Column::ALL.to_vec()),
+            columns: Column::ALL.to_vec(),
             generation: 0,
             password: None,
             sort: (Column::Name, true),
@@ -354,6 +358,10 @@ impl Browser {
     pub fn listed(&mut self, result: &Result<Listing, Error>) {
         match result {
             Ok(listing) => {
+                self.columns = Column::ALL
+                    .into_iter()
+                    .filter(|column| *column != Column::Packed || listing.entries.iter().any(|e| e.packed.is_some()))
+                    .collect();
                 self.tree = Tree::build(&listing.entries);
                 self.listing = Some(listing.clone());
                 if !self.tree.has_folder(&self.folder) {
@@ -444,7 +452,7 @@ impl Browser {
                 if ascending { order } else { order.reverse() }
             })
         });
-        let mut model = table::Model::new(Column::ALL.to_vec());
+        let mut model = table::Model::new(self.columns.clone());
         for node in nodes {
             let _ = model.insert(Row::new(node));
         }

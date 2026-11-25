@@ -179,10 +179,13 @@ impl App {
         open.map(|_| cosmic::action::none())
     }
 
-    /// Asks the question the job stands on: opens the window and gives the keyboard to the
-    /// field the question needs.
+    /// Asks the question the job stands on: opens the window, or grows the open one to fit
+    /// the question, and gives the keyboard to the field the question needs.
     fn ask(&mut self) -> Task<Message> {
-        let open = self.open_progress();
+        let open = match (self.progress_window, &self.job) {
+            (Some(id), Some(job)) => window::resize(id, job.size()),
+            _ => self.open_progress(),
+        };
         let focus = match self.job.as_ref().map(|job| &job.phase) {
             Some(Phase::Password { .. }) => widget::text_input::focus(progress::password_id()),
             Some(Phase::Form) => widget::text_input::focus(progress::name_id()),
