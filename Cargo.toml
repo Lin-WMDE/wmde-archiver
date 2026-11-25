@@ -14,6 +14,10 @@ libc = "0.2"
 encoding_rs = "0.8"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+# The worker hands questions and its result to the window over a tokio channel; the panel
+# progress is a zbus signal. Both crates are already in the graph through libcosmic.
+tokio = { version = "1", features = ["rt", "sync", "macros", "time"] }
+zbus = { version = "6.2.1", default-features = false, features = ["proxy", "tokio"] }
 
 # Interface text. Ukrainian and English only - the stack has no Russian locale, and the
 # build gate in build-packages.sh fails if an i18n/ru* directory appears.
@@ -31,6 +35,8 @@ features = [
     "tokio",
     "winit",
     "surface-message",
+    # The folder to unpack into is asked through the file chooser portal.
+    "xdg-portal",
 ]
 
 [features]

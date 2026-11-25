@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=Archiver
+Name[uk]=Архіватор
+Comment=Progress of unpacking and packing
+Comment[uk]=Перебіг розпакування і пакування
+Exec=wmde-archiver
+Terminal=false
+Type=Application
+NoDisplay=true
+Icon=fun.wmde.Archiver.progress
+Keywords=WMDE;

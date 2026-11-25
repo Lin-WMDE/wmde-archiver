@@ -6,7 +6,9 @@ mod cli;
 #[allow(dead_code)]
 mod engine;
 mod localize;
+mod progress;
 mod spawn;
+mod unity;
 
 use std::process::{Command, ExitCode};
 
@@ -47,9 +49,17 @@ fn main() -> ExitCode {
             for archive in rest {
                 open_elsewhere(&archive);
             }
-            app::run(archives.pop())
+            app::run(app::Flags::Browse(archives.pop()))
         }
-        cli::Mode::ExtractHere(_) | cli::Mode::ExtractTo { .. } | cli::Mode::Compress(_) => {
+        cli::Mode::ExtractHere(archives) => app::run(app::Flags::Job(progress::Job::new(
+            archives,
+            progress::Destination::Beside,
+        ))),
+        cli::Mode::ExtractTo { dest, archives } => app::run(app::Flags::Job(progress::Job::new(
+            archives,
+            dest.map_or(progress::Destination::Ask, progress::Destination::Folder),
+        ))),
+        cli::Mode::Compress(_) => {
             eprintln!("wmde-archiver: this mode is not available yet");
             return ExitCode::FAILURE;
         }

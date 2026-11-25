@@ -8,3 +8,33 @@ add = Add
 extract = Extract
 test = Test
 delete = Delete
+
+## The progress window
+
+progress-title = Unpacking
+progress-percent = {$percent}% complete
+unpacking = Unpacking "{$archive}"
+unpacking-of = {$what} ({$number} of {$count})
+cancel = Cancel
+close = Close
+choose-folder = Unpack into
+unpack-here = Unpack here
+unpack = Unpack
+password-title = Password required
+password-body = "{$archive}" is protected with a password.
+password-wrong = The password is wrong
+password-skipped = not unpacked: no password
+conflict-title = "{$name}" already exists
+conflict-body = The folder "{$folder}" already has a file with this name.
+conflict-for-all = Do this for all remaining files
+replace = Replace
+skip = Skip
+keep-both = Keep both
+finished-title = Unpacking finished with problems
+skipped-unsafe = {$count ->
+    [one] {$count} entry was left out: it would have landed outside the folder
+   *[other] {$count} entries were left out: they would have landed outside the folder
+}
+error-unsupported = not an archive, or a format this program does not read
+error-corrupt = the archive is damaged ({$details})
+error-no-space = not enough space on the disk

@@ -244,6 +244,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.3",
  "serde",
+ "serde_repr",
  "tokio",
  "wayland-backend",
  "wayland-client",
@@ -6361,8 +6362,10 @@ dependencies = [
  "libc",
  "libcosmic",
  "rust-embed",
+ "tokio",
  "tracing",
  "tracing-subscriber",
+ "zbus 6.5.0",
 ]
 
 [[package]]
