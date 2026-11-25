@@ -372,7 +372,6 @@ fn seven_zip_round_trip() {
     seven_zip_create(&src, &archive, None, &["docs"]);
 
     let listing = super::list(&archive, None, None).unwrap();
-    assert_eq!(listing.backend, super::Backend::SevenZip);
     let mut paths: Vec<_> = listing.entries.iter().filter_map(|e| e.path.clone()).collect();
     paths.sort();
     assert_eq!(paths, ["docs", "docs/2026", "docs/2026/report.txt", "docs/a*b.txt", "docs/near"]);

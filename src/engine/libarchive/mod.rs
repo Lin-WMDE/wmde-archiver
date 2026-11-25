@@ -10,7 +10,7 @@ pub mod write;
 use std::path::Path;
 
 use super::disk::{self, Space};
-use super::{Backend, CodePage, Control, Entry, Error, Kind, Listing, names};
+use super::{CodePage, Control, Entry, Error, Kind, Listing, names};
 use read::Reader;
 
 /// Lists the archive. Data is skipped, not decompressed, wherever the format allows.
@@ -57,7 +57,6 @@ pub fn list(path: &Path, password: Option<&str>, page: Option<CodePage>) -> Resu
         })
         .collect();
     Ok(Listing {
-        backend: Backend::Libarchive,
         entries,
         code_page,
         backslashes: zip,

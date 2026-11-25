@@ -10,12 +10,12 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, SystemTime};
 
 use super::create::Level;
 use super::tool::{self, Run};
-use super::{Backend, Control, Entry, Error, Kind, Listing, names};
+use super::{Control, Entry, Error, Kind, Listing, names};
 
 const PROGRAM: &str = "7z";
 
@@ -88,7 +88,6 @@ pub fn list(path: &Path, password: Option<&str>) -> Result<Listing, Error> {
         return Err(error);
     }
     Ok(Listing {
-        backend: Backend::SevenZip,
         entries: parse_listing(&String::from_utf8_lossy(&run.stdout)),
         code_page: None,
         backslashes: false,
@@ -330,9 +329,10 @@ impl Drop for Scratch {
     }
 }
 
-/// Whether the 7z program is installed. The package depends on it, so `false` means a
-/// broken system rather than a choice.
+/// Whether the 7z program is installed: the tests that need it skip themselves without it.
+#[cfg(test)]
 pub fn available() -> bool {
+    use std::process::Stdio;
     command()
         .arg("i")
         .stdin(Stdio::null())

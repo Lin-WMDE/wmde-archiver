@@ -89,3 +89,10 @@ update-failed = The archive was not changed
 delete-title = Delete from the archive?
 delete-one = "{$name}" will be deleted from the archive. This cannot be undone.
 delete-many = {$count} items will be deleted from the archive. This cannot be undone.
+
+## About
+
+about = About
+comment = Open, unpack, create and change archives
+repository = Repository
+support = Support

@@ -198,13 +198,6 @@ impl Reader {
         }
     }
 
-    pub fn format_name(&self) -> String {
-        // SAFETY: valid handle; the name is a static string or null.
-        unsafe { bytes(ffi::archive_format_name(self.archive)) }
-            .map(|name| String::from_utf8_lossy(&name).into_owned())
-            .unwrap_or_default()
-    }
-
     fn check(&self, rc: libc::c_int) -> Result<(), Error> {
         if rc >= ffi::ARCHIVE_WARN {
             if rc == ffi::ARCHIVE_WARN {

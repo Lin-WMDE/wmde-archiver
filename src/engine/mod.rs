@@ -56,7 +56,6 @@ pub struct Entry {
 /// The contents of an archive.
 #[derive(Clone, Debug)]
 pub struct Listing {
-    pub backend: Backend,
     pub entries: Vec<Entry>,
     /// The code page the names that are not UTF-8 were read with; `None` when every name was
     /// UTF-8.

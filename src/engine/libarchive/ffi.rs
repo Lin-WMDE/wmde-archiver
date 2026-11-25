@@ -23,12 +23,10 @@ pub struct archive_entry {
     _private: [u8; 0],
 }
 
+/// Return codes: end of archive, and the worst code that still means success. Anything below
+/// `ARCHIVE_WARN` (`ARCHIVE_FAILED`, `ARCHIVE_FATAL`) is an error.
 pub const ARCHIVE_EOF: c_int = 1;
-pub const ARCHIVE_OK: c_int = 0;
-pub const ARCHIVE_RETRY: c_int = -10;
 pub const ARCHIVE_WARN: c_int = -20;
-pub const ARCHIVE_FAILED: c_int = -25;
-pub const ARCHIVE_FATAL: c_int = -30;
 
 pub const ARCHIVE_FORMAT_BASE_MASK: c_int = 0x00ff_0000;
 pub const ARCHIVE_FORMAT_TAR: c_int = 0x0003_0000;
@@ -54,7 +52,6 @@ unsafe extern "C" {
     pub fn archive_read_support_filter_all(a: *mut archive) -> c_int;
     pub fn archive_read_support_format_all(a: *mut archive) -> c_int;
     pub fn archive_read_support_format_raw(a: *mut archive) -> c_int;
-    pub fn archive_read_set_options(a: *mut archive, opts: *const c_char) -> c_int;
     pub fn archive_read_add_passphrase(a: *mut archive, passphrase: *const c_char) -> c_int;
     pub fn archive_read_open_filename(
         a: *mut archive,
@@ -62,15 +59,12 @@ unsafe extern "C" {
         block_size: size_t,
     ) -> c_int;
     pub fn archive_read_next_header(a: *mut archive, entry: *mut *mut archive_entry) -> c_int;
-    pub fn archive_read_data(a: *mut archive, buff: *mut c_void, size: size_t) -> ssize_t;
     pub fn archive_read_data_block(
         a: *mut archive,
         buff: *mut *const c_void,
         size: *mut size_t,
         offset: *mut i64,
     ) -> c_int;
-    pub fn archive_read_data_skip(a: *mut archive) -> c_int;
-    pub fn archive_read_has_encrypted_entries(a: *mut archive) -> c_int;
 
     pub fn archive_write_new() -> *mut archive;
     pub fn archive_write_free(a: *mut archive) -> c_int;
@@ -95,7 +89,6 @@ unsafe extern "C" {
     pub fn archive_errno(a: *mut archive) -> c_int;
     pub fn archive_error_string(a: *mut archive) -> *const c_char;
     pub fn archive_format(a: *mut archive) -> c_int;
-    pub fn archive_format_name(a: *mut archive) -> *const c_char;
 
     pub fn archive_entry_new() -> *mut archive_entry;
     pub fn archive_entry_free(entry: *mut archive_entry);

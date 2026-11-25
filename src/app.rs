@@ -16,8 +16,10 @@ use std::time::Duration;
 use cosmic::app::{Core, Settings, Task};
 use cosmic::iced::keyboard::{self, Key, Modifiers, key::Named};
 use cosmic::iced::{Length, Limits, Size, Subscription, event, window};
+use cosmic::ApplicationExt;
 use cosmic::prelude::*;
 use cosmic::widget;
+use cosmic::widget::about::About;
 use cosmic::widget::table::Entity;
 
 use crate::browser::{self, Browser, Column, Node, State};
@@ -118,6 +120,7 @@ pub enum Message {
     FormCreate,
     Cancel,
     Close,
+    About,
     WindowDrag(window::Id),
     /// A close asked for while the window still exists.
     WindowCloseRequest(window::Id),
@@ -137,6 +140,7 @@ pub struct App {
     pending: Option<Pending>,
     /// Paths inside the archive the delete question is about.
     deleting: Option<Vec<String>>,
+    about: About,
 }
 
 impl App {
@@ -452,8 +456,14 @@ impl App {
         }
         match command {
             Command::Extract => {
+                // Nothing selected means what the window shows: the whole archive at the top,
+                // the open folder further down.
+                let mut selection = browser.selection();
+                if selection.is_empty() && !browser.folder.is_empty() {
+                    selection.push(browser.folder.clone());
+                }
                 self.pending = Some(Pending {
-                    selection: browser.selection(),
+                    selection,
                     base: browser.folder.clone(),
                 });
                 ask_folder(browser.archive.parent().map(Path::to_path_buf))
@@ -556,6 +566,18 @@ impl cosmic::Application for App {
             modifiers: Modifiers::empty(),
             pending: None,
             deleting: None,
+            about: About::default()
+                .name(fl!("app-title"))
+                .icon(widget::icon::from_name(APP_ID))
+                .version(env!("CARGO_PKG_VERSION"))
+                .author("WMDE")
+                .comments(fl!("comment"))
+                .license("GPL-3.0-only")
+                .license_url("https://spdx.org/licenses/GPL-3.0-only")
+                .links([
+                    (fl!("repository"), "https://github.com/Lin-WMDE/wmde-archiver"),
+                    (fl!("support"), "https://github.com/Lin-WMDE/wmde-archiver/issues"),
+                ]),
         };
         let task = match flags {
             Flags::Browse(archive) => {
@@ -604,13 +626,24 @@ impl cosmic::Application for App {
                 button.into()
             })
             .collect();
+        items.push(widget::space::horizontal().width(Length::Fill).into());
         // Only an archive with names that are not UTF-8 has a code page to choose.
         if let Some(page) = self.browser.as_ref().and_then(Browser::code_page) {
             let selected = CodePage::ALL.iter().position(|p| *p == page);
-            items.push(widget::space::horizontal().width(Length::Fill).into());
             items.push(widget::text::body(fl!("names-encoding")).into());
             items.push(widget::dropdown(&PAGES[..], selected, Message::Encoding).into());
         }
+        items.push(
+            widget::tooltip(
+                widget::icon::from_name("help-about-symbolic")
+                    .apply(widget::button::icon)
+                    .padding(8)
+                    .on_press(Message::About),
+                widget::text::body(fl!("about")),
+                widget::tooltip::Position::Bottom,
+            )
+            .into(),
+        );
         items
     }
 
@@ -816,6 +849,7 @@ impl cosmic::Application for App {
                 }
             }
             Message::Close => return self.end_job(),
+            Message::About => return self.open_about(self.about.clone()),
             Message::WindowDrag(id) => return self.core.drag(Some(id)),
             Message::WindowCloseRequest(id) => {
                 if self.progress_window == Some(id) {

@@ -3,8 +3,6 @@
 mod app;
 mod browser;
 mod cli;
-// The window reaches the engine stage by stage; until then the tests are its only caller.
-#[allow(dead_code)]
 mod engine;
 mod localize;
 mod progress;

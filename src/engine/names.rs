@@ -29,13 +29,6 @@ impl CodePage {
             Self::Cp1251 => WINDOWS_1251,
         }
     }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Cp866 => "CP866",
-            Self::Cp1251 => "CP1251",
-        }
-    }
 }
 
 /// Decodes one stored name. UTF-8 wins whenever the bytes are valid UTF-8, whatever `page`
