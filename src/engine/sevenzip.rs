@@ -87,6 +87,7 @@ pub fn list(path: &Path, password: Option<&str>) -> Result<Listing, Error> {
         backend: Backend::SevenZip,
         entries: parse_listing(&String::from_utf8_lossy(&run.stdout)),
         code_page: None,
+        backslashes: false,
     })
 }
 

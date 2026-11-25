@@ -59,6 +59,7 @@ pub fn list(path: &Path, password: Option<&str>, page: Option<CodePage>) -> Resu
         backend: Backend::Libarchive,
         entries,
         code_page,
+        backslashes: zip,
     })
 }
 

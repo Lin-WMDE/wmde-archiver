@@ -3,21 +3,26 @@
 //! The application. It runs in one of two shapes:
 //!
 //! - an archive window: the archive's name in the title bar, the commands on the strip under
-//!   it, then the path inside the archive and the list of what lies there;
+//!   it, then the path inside the archive and the list of what lies there. What it starts -
+//!   unpacking, a test, opening a file - runs in the progress window beside it;
 //! - a job without a main window, started by the file manager: the progress window opens
 //!   when the job has run long enough or has something to ask, and the process ends with it.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process;
 use std::sync::Arc;
 use std::time::Duration;
 
 use cosmic::app::{Core, Settings, Task};
+use cosmic::iced::keyboard::{self, Key, Modifiers, key::Named};
 use cosmic::iced::{Length, Limits, Size, Subscription, event, window};
 use cosmic::prelude::*;
 use cosmic::widget;
+use cosmic::widget::table::Entity;
 
-use crate::engine::Error;
+use crate::browser::{self, Browser, Column, Node, State};
 use crate::engine::extract::{Outcome, Resolution};
+use crate::engine::{CodePage, Error, Listing};
 use crate::fl;
 use crate::progress::{self, Event, Job, PROGRESS_APP_ID, Phase};
 use crate::unity;
@@ -25,6 +30,9 @@ use crate::unity;
 /// The archive window's app id: the basename of `res/fun.wmde.Archiver.desktop` and its
 /// `Icon=`, and the name the settings are kept under.
 pub const APP_ID: &str = "fun.wmde.Archiver";
+
+/// The code pages the strip offers for names that are not UTF-8, in `CodePage::ALL` order.
+const PAGES: [&str; 2] = ["CP866", "CP1251"];
 
 /// The commands on the strip, in the order they stand there.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -65,13 +73,32 @@ pub enum Flags {
     Job(Job),
 }
 
+/// What the folder chooser was opened for in the archive window.
+#[derive(Debug)]
+struct Pending {
+    selection: Vec<String>,
+    base: String,
+}
+
 #[derive(Clone, Debug)]
 pub enum Message {
     Command(Command),
     /// Redraws a running job and moves its progress to the panel.
     Tick,
     FolderChosen(Option<PathBuf>),
+    ArchiveChosen(Option<PathBuf>),
+    OpenArchive,
     Worker(Event),
+    Listed(Arc<Result<Listing, Error>>),
+    UnlockInput(String),
+    UnlockSubmit,
+    OpenFolder(String),
+    RowClick(u64, Entity),
+    RowOpen(u64, Entity),
+    Sort(Column),
+    Encoding(usize),
+    Key(Key, Modifiers),
+    Modifiers(Modifiers),
     PasswordInput(String),
     PasswordSubmit,
     PasswordCancel,
@@ -94,17 +121,29 @@ pub enum Message {
 
 pub struct App {
     core: Core,
-    archive: Option<PathBuf>,
+    browser: Option<Browser>,
     job: Option<Job>,
+    /// A job with no archive window: the process ends with it.
+    standalone: bool,
     progress_window: Option<window::Id>,
     unity: Option<unity::Sender>,
+    modifiers: Modifiers,
+    pending: Option<Pending>,
 }
 
 impl App {
     fn title(&self) -> String {
-        match self.archive.as_deref().and_then(|path| path.file_name()) {
-            Some(name) => fl!("window-title", archive = name.to_string_lossy()),
+        match &self.browser {
+            Some(browser) => fl!("window-title", archive = browser.archive_name()),
             None => fl!("app-title"),
+        }
+    }
+
+    fn retitle(&mut self) -> Task<Message> {
+        let title = self.title();
+        match self.core.main_window_id() {
+            Some(id) => self.set_window_title(title, id),
+            None => Task::none(),
         }
     }
 
@@ -129,7 +168,7 @@ impl App {
     }
 
     /// Asks the question the job stands on: opens the window and gives the keyboard to the
-    /// password field when that is the question.
+    /// field the question needs.
     fn ask(&mut self) -> Task<Message> {
         let open = self.open_progress();
         let focus = match self.job.as_ref().map(|job| &job.phase) {
@@ -156,14 +195,40 @@ impl App {
         }
     }
 
-    fn quit(&mut self) -> Task<Message> {
+    /// Ends the job: the process when it has no archive window, the progress window when it
+    /// does.
+    fn end_job(&mut self) -> Task<Message> {
         if let Some(unity) = &self.unity {
             unity.send(unity::Update {
                 progress: 0.0,
                 visible: false,
             });
         }
-        cosmic::iced::exit()
+        if self.standalone {
+            return cosmic::iced::exit();
+        }
+        if let Some(job) = self.job.take()
+            && let Some(browser) = self.browser.as_mut()
+            && job.problems.is_empty()
+            && let Some(password) = job.password()
+        {
+            // A password that worked once is not asked for again in the same window.
+            browser.password = Some(password);
+        }
+        match self.progress_window.take() {
+            Some(id) => window::close(id),
+            None => Task::none(),
+        }
+    }
+
+    /// Starts a job from the archive window; one at a time.
+    fn start_job(&mut self, mut job: Job) -> Task<Message> {
+        if self.job.is_some() {
+            return Task::none();
+        }
+        let task = job.start();
+        self.job = Some(job);
+        task
     }
 
     /// What follows the end of one archive: the next, the report, or the end.
@@ -175,7 +240,7 @@ impl App {
             return job.start();
         }
         if job.problems.is_empty() {
-            return self.quit();
+            return self.end_job();
         }
         job.phase = Phase::Finished;
         self.ask()
@@ -186,7 +251,34 @@ impl App {
             return Task::none();
         };
         match result.as_ref() {
-            Ok(()) | Err(Error::Cancelled) => self.quit(),
+            Ok(()) | Err(Error::Cancelled) => self.end_job(),
+            Err(error) => {
+                job.record(progress::describe(error), Vec::new());
+                job.phase = Phase::Finished;
+                self.ask()
+            }
+        }
+    }
+
+    fn tested(&mut self, result: &Arc<Result<(), Error>>) -> Task<Message> {
+        let Some(job) = self.job.as_mut() else {
+            return Task::none();
+        };
+        match result.as_ref() {
+            Ok(()) => {
+                job.notice = Some(fl!("test-ok"));
+                job.phase = Phase::Finished;
+                self.ask()
+            }
+            Err(Error::PasswordRequired | Error::WrongPassword) => {
+                let wrong = matches!(result.as_ref(), Err(Error::WrongPassword));
+                job.phase = Phase::Password {
+                    input: String::new(),
+                    wrong,
+                };
+                self.ask()
+            }
+            Err(Error::Cancelled) => self.end_job(),
             Err(error) => {
                 job.record(progress::describe(error), Vec::new());
                 job.phase = Phase::Finished;
@@ -207,23 +299,22 @@ impl App {
                         outcome.skipped.clone(),
                     );
                 }
+                if job.opens()
+                    && let Some(file) = outcome.placed.first()
+                {
+                    open_with_application(file);
+                }
                 self.next()
             }
-            Err(Error::PasswordRequired) => {
+            Err(Error::PasswordRequired | Error::WrongPassword) => {
+                let wrong = matches!(result.as_ref(), Err(Error::WrongPassword));
                 job.phase = Phase::Password {
                     input: String::new(),
-                    wrong: false,
+                    wrong,
                 };
                 self.ask()
             }
-            Err(Error::WrongPassword) => {
-                job.phase = Phase::Password {
-                    input: String::new(),
-                    wrong: true,
-                };
-                self.ask()
-            }
-            Err(Error::Cancelled) => self.quit(),
+            Err(Error::Cancelled) => self.end_job(),
             Err(error) => {
                 job.record(progress::describe(error), Vec::new());
                 self.next()
@@ -236,21 +327,130 @@ impl App {
         let Some(job) = self.job.as_mut() else {
             return Task::none();
         };
-        match std::mem::replace(&mut job.phase, Phase::Finished) {
-            // The worker stops at its next block and reports `Cancelled`, which ends the
-            // process once the staging folder has been cleaned up.
+        match &job.phase {
+            // The worker stops at its next block and reports `Cancelled`, which ends the job
+            // once the staging folder has been cleaned up.
             Phase::Running => {
-                job.phase = Phase::Running;
                 job.cancel();
                 Task::none()
             }
-            Phase::Conflict { reply, .. } => {
-                job.phase = Phase::Running;
-                let _ = reply.send(None);
+            Phase::Conflict { .. } => {
+                if let Phase::Conflict { reply, .. } = std::mem::replace(&mut job.phase, Phase::Running) {
+                    let _ = reply.send(None);
+                }
                 Task::none()
             }
-            _ => self.quit(),
+            _ => self.end_job(),
         }
+    }
+
+    /// Opens a file from the archive with its application, through a folder in the cache.
+    fn open_entry(&mut self, node: &Node) -> Task<Message> {
+        let Some(browser) = &self.browser else {
+            return Task::none();
+        };
+        let folder = match browser::open_folder() {
+            Ok(folder) => folder,
+            Err(error) => {
+                tracing::error!("no folder to open files from archives in: {error}");
+                return Task::none();
+            }
+        };
+        let base = node.path.rsplit_once('/').map_or("", |(parent, _)| parent).to_owned();
+        let job = Job::unpack_selection(
+            browser.archive.clone(),
+            folder,
+            vec![node.path.clone()],
+            base,
+            browser.password.clone(),
+            browser.code_page(),
+            true,
+        );
+        self.start_job(job)
+    }
+
+    /// A row of the list asked to open: a folder opens in place, a file in its application.
+    fn activate(&mut self, node: Node) -> Task<Message> {
+        if node.folder {
+            if let Some(browser) = self.browser.as_mut() {
+                browser.open_folder(node.path);
+            }
+            Task::none()
+        } else {
+            self.open_entry(&node)
+        }
+    }
+
+    fn command(&mut self, command: Command) -> Task<Message> {
+        let Some(browser) = &self.browser else {
+            return Task::none();
+        };
+        if !browser.is_ready() || self.job.is_some() {
+            return Task::none();
+        }
+        match command {
+            Command::Extract => {
+                self.pending = Some(Pending {
+                    selection: browser.selection(),
+                    base: browser.folder.clone(),
+                });
+                ask_folder(browser.archive.parent().map(Path::to_path_buf))
+            }
+            Command::Test => {
+                let job = Job::test(browser.archive.clone(), browser.password.clone());
+                self.start_job(job)
+            }
+            Command::Add | Command::Delete => Task::none(),
+        }
+    }
+
+    fn key(&mut self, key: &Key, modifiers: Modifiers) -> Task<Message> {
+        let Some(browser) = self.browser.as_mut() else {
+            return Task::none();
+        };
+        if !browser.is_ready() {
+            return Task::none();
+        }
+        match key {
+            Key::Named(Named::Backspace) => {
+                browser.up();
+            }
+            Key::Named(Named::Enter) => {
+                let selected = browser.selection();
+                if let [path] = selected.as_slice()
+                    && let Some(node) = browser.node_at(path).cloned()
+                {
+                    return self.activate(node);
+                }
+            }
+            Key::Character(c) if modifiers.control() && c.eq_ignore_ascii_case("a") => browser.select_all(),
+            _ => {}
+        }
+        Task::none()
+    }
+
+    fn command_enabled(&self, command: Command) -> bool {
+        let ready = self.browser.as_ref().is_some_and(Browser::is_ready) && self.job.is_none();
+        match command {
+            Command::Extract | Command::Test => ready,
+            Command::Add | Command::Delete => false,
+        }
+    }
+
+    fn empty_view(&self) -> Element<'_, Message> {
+        let spacing = cosmic::theme::spacing();
+        widget::container(
+            widget::column::with_children([
+                widget::text::body(fl!("no-archive")).into(),
+                widget::button::standard(fl!("open-archive"))
+                    .on_press(Message::OpenArchive)
+                    .into(),
+            ])
+            .spacing(spacing.space_s)
+            .align_x(cosmic::iced::Alignment::Center),
+        )
+        .center(Length::Fill)
+        .into()
     }
 }
 
@@ -276,24 +476,31 @@ impl cosmic::Application for App {
         core.window.title_bar = cosmic::app::TitleBar::Normal;
         let mut app = App {
             core,
-            archive: None,
+            browser: None,
             job: None,
+            standalone: false,
             progress_window: None,
-            unity: None,
+            unity: Some(unity::spawn()),
+            modifiers: Modifiers::empty(),
+            pending: None,
         };
         let task = match flags {
             Flags::Browse(archive) => {
-                app.archive = archive;
-                let title = app.title();
-                match app.core.main_window_id() {
-                    Some(id) => app.set_window_title(title, id),
+                let load = match archive {
+                    Some(archive) => {
+                        let mut browser = Browser::new(archive);
+                        let load = browser.load();
+                        app.browser = Some(browser);
+                        load
+                    }
                     None => Task::none(),
-                }
+                };
+                Task::batch([app.retitle(), load])
             }
             Flags::Job(mut job) => {
-                app.unity = Some(unity::spawn());
+                app.standalone = true;
                 let task = match job.phase {
-                    Phase::Choosing => ask_folder(),
+                    Phase::Choosing => ask_folder(None),
                     Phase::Form => Task::none(),
                     _ => job.start(),
                 };
@@ -313,19 +520,30 @@ impl cosmic::Application for App {
     /// The commands live on the strip under the title bar: the title bar of the Normal
     /// variant carries only the title and the window buttons.
     fn header_strip(&self) -> Vec<Element<'_, Self::Message>> {
-        Command::ALL
+        let mut items: Vec<Element<'_, Message>> = Command::ALL
             .into_iter()
             .map(|command| {
-                widget::button::text(command.label())
-                    .leading_icon(widget::icon::from_name(command.icon()).size(16))
-                    .into()
+                let mut button = widget::button::text(command.label())
+                    .leading_icon(widget::icon::from_name(command.icon()).size(16));
+                if self.command_enabled(command) {
+                    button = button.on_press(Message::Command(command));
+                }
+                button.into()
             })
-            .collect()
+            .collect();
+        // Only an archive with names that are not UTF-8 has a code page to choose.
+        if let Some(page) = self.browser.as_ref().and_then(Browser::code_page) {
+            let selected = CodePage::ALL.iter().position(|p| *p == page);
+            items.push(widget::space::horizontal().width(Length::Fill).into());
+            items.push(widget::text::body(fl!("names-encoding")).into());
+            items.push(widget::dropdown(&PAGES[..], selected, Message::Encoding).into());
+        }
+        items
     }
 
     fn update(&mut self, message: Self::Message) -> Task<Self::Message> {
         match message {
-            Message::Command(_) => {}
+            Message::Command(command) => return self.command(command),
             Message::Tick => {
                 let due = self
                     .job
@@ -337,17 +555,88 @@ impl cosmic::Application for App {
                 }
             }
             Message::FolderChosen(folder) => {
-                let Some(job) = self.job.as_mut() else {
-                    return Task::none();
-                };
-                return match folder {
-                    Some(folder) => {
-                        job.set_destination(folder);
-                        job.start()
-                    }
-                    None => self.quit(),
-                };
+                if let Some(job) = self.job.as_mut()
+                    && matches!(job.phase, Phase::Choosing)
+                {
+                    return match folder {
+                        Some(folder) => {
+                            job.set_destination(folder);
+                            job.start()
+                        }
+                        None => self.end_job(),
+                    };
+                }
+                if let (Some(pending), Some(folder), Some(browser)) = (self.pending.take(), folder, &self.browser) {
+                    let job = Job::unpack_selection(
+                        browser.archive.clone(),
+                        folder,
+                        pending.selection,
+                        pending.base,
+                        browser.password.clone(),
+                        browser.code_page(),
+                        false,
+                    );
+                    return self.start_job(job);
+                }
             }
+            Message::OpenArchive => return ask_archive(),
+            Message::ArchiveChosen(Some(archive)) => {
+                let mut browser = Browser::new(archive);
+                let load = browser.load();
+                self.browser = Some(browser);
+                return Task::batch([self.retitle(), load]);
+            }
+            Message::ArchiveChosen(None) => {}
+            Message::Listed(result) => {
+                if let Some(browser) = self.browser.as_mut() {
+                    browser.listed(&result);
+                    if matches!(browser.state, State::Locked { .. }) {
+                        return widget::text_input::focus(progress::password_id());
+                    }
+                }
+            }
+            Message::UnlockInput(text) => {
+                if let Some(State::Locked { input, .. }) = self.browser.as_mut().map(|b| &mut b.state) {
+                    *input = text;
+                }
+            }
+            Message::UnlockSubmit => {
+                if let Some(browser) = self.browser.as_mut()
+                    && let State::Locked { input, .. } = &browser.state
+                    && !input.is_empty()
+                {
+                    browser.password = Some(input.clone());
+                    return browser.load();
+                }
+            }
+            Message::OpenFolder(folder) => {
+                if let Some(browser) = self.browser.as_mut() {
+                    browser.open_folder(folder);
+                }
+            }
+            Message::RowClick(generation, entity) => {
+                let (ctrl, shift) = (self.modifiers.control(), self.modifiers.shift());
+                if let Some(browser) = self.browser.as_mut() {
+                    browser.click(generation, entity, ctrl, shift);
+                }
+            }
+            Message::RowOpen(generation, entity) => {
+                if let Some(node) = self.browser.as_ref().and_then(|b| b.node(generation, entity)).cloned() {
+                    return self.activate(node);
+                }
+            }
+            Message::Sort(column) => {
+                if let Some(browser) = self.browser.as_mut() {
+                    browser.sort_by(column);
+                }
+            }
+            Message::Encoding(index) => {
+                if let (Some(browser), Some(page)) = (self.browser.as_mut(), CodePage::ALL.get(index)) {
+                    browser.recode(*page);
+                }
+            }
+            Message::Key(key, modifiers) => return self.key(&key, modifiers),
+            Message::Modifiers(modifiers) => self.modifiers = modifiers,
             Message::Worker(Event::Conflict(path, reply)) => {
                 if let Some(job) = self.job.as_mut() {
                     job.phase = Phase::Conflict {
@@ -360,6 +649,7 @@ impl cosmic::Application for App {
             }
             Message::Worker(Event::Unpacked(result)) => return self.finished(&result),
             Message::Worker(Event::Packed(result)) => return self.packed(&result),
+            Message::Worker(Event::Tested(result)) => return self.tested(&result),
             Message::FormName(name) => {
                 if let Some(form) = self.job.as_mut().and_then(Job::form_mut) {
                     form.name = name;
@@ -435,7 +725,7 @@ impl cosmic::Application for App {
                     job.cancel();
                 }
             }
-            Message::Close => return self.quit(),
+            Message::Close => return self.end_job(),
             Message::WindowDrag(id) => return self.core.drag(Some(id)),
             Message::WindowCloseRequest(id) => {
                 if self.progress_window == Some(id) {
@@ -448,7 +738,10 @@ impl cosmic::Application for App {
                     if let Some(job) = &self.job {
                         job.cancel();
                     }
-                    return self.quit();
+                    if self.standalone {
+                        return self.end_job();
+                    }
+                    self.job = None;
                 }
             }
         }
@@ -456,13 +749,10 @@ impl cosmic::Application for App {
     }
 
     fn view(&self) -> Element<'_, Self::Message> {
-        let text = match self.archive {
-            Some(_) => self.title(),
-            None => fl!("no-archive"),
-        };
-        widget::container(widget::text::body(text))
-            .center(Length::Fill)
-            .into()
+        match &self.browser {
+            Some(browser) => browser.view(),
+            None => self.empty_view(),
+        }
     }
 
     fn view_window(&self, id: window::Id) -> Element<'_, Self::Message> {
@@ -479,9 +769,17 @@ impl cosmic::Application for App {
     }
 
     fn subscription(&self) -> Subscription<Self::Message> {
-        let mut subscriptions = vec![event::listen_with(|event, _, id| match event {
+        let mut subscriptions = vec![event::listen_with(|event, status, id| match event {
             cosmic::iced::Event::Window(window::Event::CloseRequested) => {
                 Some(Message::WindowCloseRequest(id))
+            }
+            cosmic::iced::Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
+                Some(Message::Modifiers(modifiers))
+            }
+            cosmic::iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
+                if status == event::Status::Ignored =>
+            {
+                Some(Message::Key(key, modifiers))
             }
             _ => None,
         })];
@@ -496,19 +794,46 @@ impl cosmic::Application for App {
     }
 }
 
-/// The folder chooser, through the portal.
-fn ask_folder() -> Task<Message> {
-    cosmic::task::future(async {
-        let chosen = cosmic::dialog::file_chooser::open::Dialog::new()
+/// The folder chooser, through the portal, starting in `start` when given.
+fn ask_folder(start: Option<PathBuf>) -> Task<Message> {
+    cosmic::task::future(async move {
+        let mut dialog = cosmic::dialog::file_chooser::open::Dialog::new()
             .title(fl!("choose-folder"))
             .accept_label(fl!("unpack-here"))
-            .modal(false)
+            .modal(false);
+        if let Some(start) = start {
+            dialog = dialog.directory(start);
+        }
+        let chosen = dialog
             .open_folder()
             .await
             .ok()
             .and_then(|response| response.url().to_file_path().ok());
         Message::FolderChosen(chosen)
     })
+}
+
+/// The file chooser for an archive to open in an empty window.
+fn ask_archive() -> Task<Message> {
+    cosmic::task::future(async move {
+        let chosen = cosmic::dialog::file_chooser::open::Dialog::new()
+            .title(fl!("open-archive"))
+            .modal(false)
+            .open_file()
+            .await
+            .ok()
+            .and_then(|response| response.url().to_file_path().ok());
+        Message::ArchiveChosen(chosen)
+    })
+}
+
+/// Hands a file to the application the system opens it with.
+fn open_with_application(file: &Path) {
+    let mut command = process::Command::new("xdg-open");
+    command.arg(file);
+    if let Err(error) = crate::spawn::detached(&mut command) {
+        tracing::error!("could not open {}: {error}", file.display());
+    }
 }
 
 pub fn run(flags: Flags) -> cosmic::iced::Result {

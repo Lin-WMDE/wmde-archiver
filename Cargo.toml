@@ -12,6 +12,8 @@ libc = "0.2"
 # CP866 and CP1251 for zip names written without the UTF-8 flag; the same crate wmde-edit
 # reads text files with.
 encoding_rs = "0.8"
+# The icon of a file inside an archive, guessed from its name; already in the graph.
+mime_guess = "2.0.5"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 # The worker hands questions and its result to the window over a tokio channel; the panel

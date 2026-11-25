@@ -6361,6 +6361,7 @@ dependencies = [
  "i18n-embed-fl",
  "libc",
  "libcosmic",
+ "mime_guess",
  "rust-embed",
  "tokio",
  "tracing",

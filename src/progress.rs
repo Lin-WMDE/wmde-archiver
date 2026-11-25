@@ -25,7 +25,7 @@ use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use crate::app::Message;
 use crate::engine::create::{self, Format, Level};
 use crate::engine::extract::{self, Ask, Outcome, Request, Resolution};
-use crate::engine::{Control, Error};
+use crate::engine::{CodePage, Control, Error};
 use crate::fl;
 
 /// The progress window's own app id: the panel groups and paints by app id, so this is what
@@ -69,6 +69,7 @@ pub enum Event {
     Conflict(PathBuf, mpsc::Sender<Option<(Resolution, bool)>>),
     Unpacked(Arc<Result<Outcome, Error>>),
     Packed(Arc<Result<(), Error>>),
+    Tested(Arc<Result<(), Error>>),
 }
 
 /// Where the job stands.
@@ -254,6 +255,17 @@ enum Work {
         destination: Destination,
         index: usize,
         password: Option<String>,
+        /// Paths inside the archive; empty for everything.
+        selection: Vec<String>,
+        /// The folder inside the archive the selection is taken from, dropped from the paths.
+        base: String,
+        code_page: Option<CodePage>,
+        /// Open the one unpacked file with its application afterwards.
+        open: bool,
+    },
+    Test {
+        archive: PathBuf,
+        password: Option<String>,
     },
     Pack {
         form: Form,
@@ -265,6 +277,8 @@ enum Work {
 pub struct Job {
     work: Work,
     pub phase: Phase,
+    /// Said when the job ends well and has something to say: a test that found nothing.
+    pub notice: Option<String>,
     control: Arc<Control>,
     started: Instant,
     pub problems: Vec<Problem>,
@@ -284,9 +298,44 @@ impl Job {
                 destination,
                 index: 0,
                 password: None,
+                selection: Vec::new(),
+                base: String::new(),
+                code_page: None,
+                open: false,
             },
             phase,
         )
+    }
+
+    /// Unpacks a selection from the archive window into `folder`. With `open`, the one file
+    /// selected is opened with its application once it is out.
+    pub fn unpack_selection(
+        archive: PathBuf,
+        folder: PathBuf,
+        selection: Vec<String>,
+        base: String,
+        password: Option<String>,
+        code_page: Option<CodePage>,
+        open: bool,
+    ) -> Self {
+        Self::with(
+            Work::Unpack {
+                archives: vec![archive],
+                destination: Destination::Folder(folder),
+                index: 0,
+                password,
+                selection,
+                base,
+                code_page,
+                open,
+            },
+            Phase::Running,
+        )
+    }
+
+    /// Reads the whole archive to check it.
+    pub fn test(archive: PathBuf, password: Option<String>) -> Self {
+        Self::with(Work::Test { archive, password }, Phase::Running)
     }
 
     pub fn pack(sources: Vec<PathBuf>) -> Self {
@@ -303,6 +352,7 @@ impl Job {
         Job {
             work,
             phase,
+            notice: None,
             control: Arc::new(Control::default()),
             started: Instant::now(),
             problems: Vec::new(),
@@ -317,14 +367,28 @@ impl Job {
     pub fn form_mut(&mut self) -> Option<&mut Form> {
         match &mut self.work {
             Work::Pack { form, .. } => Some(form),
-            Work::Unpack { .. } => None,
+            Work::Unpack { .. } | Work::Test { .. } => None,
         }
+    }
+
+    /// The password the job ended up with, so the window can keep it for the next one.
+    pub fn password(&self) -> Option<String> {
+        match &self.work {
+            Work::Unpack { password, .. } | Work::Test { password, .. } => password.clone(),
+            Work::Pack { .. } => None,
+        }
+    }
+
+    /// Whether the job opens the file it unpacked.
+    pub fn opens(&self) -> bool {
+        matches!(self.work, Work::Unpack { open: true, .. })
     }
 
     /// The archive the job is working on, by name.
     fn archive_name(&self) -> String {
         match &self.work {
             Work::Unpack { archives, index, .. } => archives.get(*index).map(|a| file_name(a)).unwrap_or_default(),
+            Work::Test { archive, .. } => file_name(archive),
             Work::Pack { form, target } => target.as_deref().map_or_else(|| form.name.clone(), file_name),
         }
     }
@@ -337,14 +401,24 @@ impl Job {
 
     /// Starts the engine on the current archive.
     pub fn start(&mut self) -> Task<Message> {
-        let Work::Unpack {
-            archives,
-            destination,
-            index,
-            password,
-        } = &self.work
-        else {
-            return Task::none();
+        let (archives, destination, index, password, selection, base, code_page) = match &self.work {
+            Work::Unpack {
+                archives,
+                destination,
+                index,
+                password,
+                selection,
+                base,
+                code_page,
+                ..
+            } => (archives, destination, index, password, selection, base, code_page),
+            Work::Test { archive, password } => {
+                let (archive, password) = (archive.clone(), password.clone());
+                return self.run(move |control, _| {
+                    Event::Tested(Arc::new(extract::test(&archive, password.as_deref(), control)))
+                });
+            }
+            Work::Pack { .. } => return Task::none(),
         };
         let archive = archives[*index].clone();
         let (destination, smart) = match destination {
@@ -358,8 +432,10 @@ impl Job {
             archive,
             destination,
             password: password.clone(),
+            code_page: *code_page,
+            selection: selection.clone(),
+            base: base.clone(),
             smart,
-            ..Request::default()
         };
         self.run(move |control, tx| {
             let asker = Asker(tx.clone());
@@ -423,7 +499,7 @@ impl Job {
                 let (done, total) = (*index as f32, archives.len() as f32);
                 ((done + current) / total).clamp(0.0, 1.0)
             }
-            Work::Pack { .. } => current,
+            Work::Pack { .. } | Work::Test { .. } => current,
         }
     }
 
@@ -440,12 +516,12 @@ impl Job {
                 *password = None;
                 *index < archives.len()
             }
-            Work::Pack { .. } => false,
+            Work::Pack { .. } | Work::Test { .. } => false,
         }
     }
 
     pub fn set_password(&mut self, given: String) {
-        if let Work::Unpack { password, .. } = &mut self.work {
+        if let Work::Unpack { password, .. } | Work::Test { password, .. } = &mut self.work {
             *password = Some(given);
         }
     }
@@ -465,10 +541,10 @@ impl Job {
 
     /// The title the compositor shows, read once when the window opens.
     pub fn window_title(&self) -> String {
-        if self.is_pack() {
-            fl!("packing-title")
-        } else {
-            fl!("progress-title")
+        match self.work {
+            Work::Pack { .. } => fl!("packing-title"),
+            Work::Test { .. } => fl!("testing-title"),
+            Work::Unpack { .. } => fl!("progress-title"),
         }
     }
 
@@ -510,6 +586,7 @@ impl Job {
                 }
             }
             Work::Pack { .. } => fl!("packing", archive = self.archive_name()),
+            Work::Test { .. } => fl!("testing", archive = self.archive_name()),
         };
         widget::column::with_children([
             widget::text::body(what).into(),
@@ -564,10 +641,14 @@ impl Job {
                 lines = lines.push(widget::text::caption(name.clone()));
             }
         }
-        let title = if self.is_pack() {
-            fl!("pack-failed")
-        } else {
-            fl!("finished-title")
+        if let Some(notice) = &self.notice {
+            lines = lines.push(widget::text::body(notice.clone()));
+        }
+        let title = match self.work {
+            Work::Pack { .. } => fl!("pack-failed"),
+            Work::Test { .. } if self.problems.is_empty() => fl!("test-passed"),
+            Work::Test { .. } => fl!("test-failed"),
+            Work::Unpack { .. } => fl!("finished-title"),
         };
         widget::dialog()
             .title(title)

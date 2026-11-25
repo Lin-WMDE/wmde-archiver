@@ -53,22 +53,24 @@ pub struct Entry {
 }
 
 /// The contents of an archive.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Listing {
     pub backend: Backend,
     pub entries: Vec<Entry>,
     /// The code page the names that are not UTF-8 were read with; `None` when every name was
     /// UTF-8.
     pub code_page: Option<CodePage>,
+    /// Backslashes in names are separators: a zip, where some Windows tools wrote them.
+    pub backslashes: bool,
 }
 
 impl Listing {
     /// Decodes every name again with another code page.
-    pub fn recode(&mut self, page: CodePage, backslash_separates: bool) {
+    pub fn recode(&mut self, page: CodePage) {
         self.code_page = Some(page);
         for entry in &mut self.entries {
             let name = names::decode(&entry.raw, Some(page));
-            entry.path = names::sanitize(&name, backslash_separates);
+            entry.path = names::sanitize(&name, self.backslashes);
         }
     }
 }

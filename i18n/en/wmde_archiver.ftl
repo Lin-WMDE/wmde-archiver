@@ -61,3 +61,20 @@ name-taken = "{$name}" already exists here
 packing-title = Packing
 packing = Packing "{$archive}"
 pack-failed = The archive was not created
+
+## The archive window
+
+open-archive = Open archive
+open = Open
+loading = Reading the archive...
+open-failed = The archive cannot be opened: {$reason}
+names-encoding = File names in
+column-name = Name
+column-size = Size
+column-packed = Packed
+column-modified = Modified
+testing-title = Testing
+testing = Testing "{$archive}"
+test-ok = No errors found.
+test-passed = Test finished
+test-failed = The archive has errors

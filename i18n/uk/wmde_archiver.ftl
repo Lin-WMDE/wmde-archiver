@@ -62,3 +62,20 @@ name-taken = «{$name}» тут уже існує
 packing-title = Пакування
 packing = Пакування «{$archive}»
 pack-failed = Архів не створено
+
+## Вікно архіву
+
+open-archive = Відкрити архів
+open = Відкрити
+loading = Читання архіву…
+open-failed = Архів не вдалося відкрити: {$reason}
+names-encoding = Назви файлів у
+column-name = Імʼя
+column-size = Розмір
+column-packed = Стиснуто
+column-modified = Змінено
+testing-title = Перевірка
+testing = Перевірка «{$archive}»
+test-ok = Помилок не знайдено.
+test-passed = Перевірку завершено
+test-failed = В архіві є помилки

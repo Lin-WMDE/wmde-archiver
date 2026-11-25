@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 mod app;
+mod browser;
 mod cli;
 // The window reaches the engine stage by stage; until then the tests are its only caller.
 #[allow(dead_code)]
