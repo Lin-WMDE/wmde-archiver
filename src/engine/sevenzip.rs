@@ -199,6 +199,28 @@ pub fn test(path: &Path, password: Option<&str>, control: &Control) -> Result<()
     judge(&run, password).map_or(Ok(()), Err)
 }
 
+/// Whether `password` opens the archive, tried on its smallest encrypted file. 7z and rar add
+/// new files under whatever password they are given without opening the old ones, so a wrong
+/// one would leave the archive under two passwords. Works for RAR too: 7z reads it.
+pub fn check_password(path: &Path, password: &str, control: &Control) -> Result<(), Error> {
+    let listing = list(path, Some(password))?;
+    let smallest = listing
+        .entries
+        .iter()
+        .filter(|entry| entry.encrypted && entry.kind == Kind::File)
+        .min_by_key(|entry| entry.size.unwrap_or(u64::MAX));
+    let Some(entry) = smallest else {
+        return Ok(());
+    };
+    let mut command = command();
+    command
+        .args(["t", "-bso0", "-bsp1", "-spd", "--"])
+        .arg(path)
+        .arg(String::from_utf8_lossy(&entry.raw).as_ref());
+    let run = run(command, Some(password), Some(control), true)?;
+    judge(&run, Some(password)).map_or(Ok(()), Err)
+}
+
 /// Packs `sources` into a new 7z archive at `target`. Each source goes in under its own
 /// name: 7z keeps only the last component of a path it is given.
 pub fn create(
@@ -250,6 +272,7 @@ pub(super) fn strict(run: &Run, password: Option<&str>) -> Result<(), Error> {
 /// Deletes `names` (paths inside the archive; a folder goes with what is under it).
 pub fn delete(
     archive: &Path,
+    work: &Path,
     names: &[String],
     password: Option<&str>,
     hide_names: bool,
@@ -257,6 +280,7 @@ pub fn delete(
 ) -> Result<(), Error> {
     let mut command = command();
     command.args(["d", "-bso0", "-bsp1", "-spd", "-y"]);
+    command.arg(work_switch(work));
     secret(&mut command, password, hide_names);
     command.arg("--").arg(archive).args(names);
     let run = run(command, password, Some(control), true)?;
@@ -267,6 +291,7 @@ pub fn delete(
 /// folder with everything under it and makes the folders a new path needs.
 pub fn rename(
     archive: &Path,
+    work: &Path,
     moves: &[(String, String)],
     password: Option<&str>,
     hide_names: bool,
@@ -274,6 +299,7 @@ pub fn rename(
 ) -> Result<(), Error> {
     let mut command = command();
     command.args(["rn", "-bso0", "-bsp1", "-spd", "-y"]);
+    command.arg(work_switch(work));
     secret(&mut command, password, hide_names);
     command.arg("--").arg(archive);
     for (from, to) in moves {
@@ -291,6 +317,7 @@ pub fn rename(
 /// they point at.
 pub fn add(
     archive: &Path,
+    work: &Path,
     sources: &[PathBuf],
     into: &str,
     password: Option<&str>,
@@ -299,6 +326,7 @@ pub fn add(
 ) -> Result<(), Error> {
     let mut command = command();
     command.args(["a", "-bso0", "-bsp1", "-spd", "-y"]);
+    command.arg(work_switch(work));
     secret(&mut command, password, hide_names);
     let scratch;
     if into.is_empty() {
@@ -317,6 +345,14 @@ pub fn add(
     }
     let run = run(command, password, Some(control), true)?;
     strict(&run, password)
+}
+
+/// `-w`: the folder 7z writes the new archive in before it takes the place of the old one.
+/// The caller owns the folder and removes it, so a kill on cancel leaves nothing behind.
+pub(super) fn work_switch(work: &Path) -> OsString {
+    let mut switch = OsString::from("-w");
+    switch.push(work);
+    switch
 }
 
 /// The password switches: a bare -p reads it from standard input; -mhe keeps the names

@@ -54,29 +54,55 @@ pub fn apply(request: &Request, control: &Control) -> Result<(), Error> {
     // They also write the new archive with the default mode; it gets the old one back, so a
     // private archive stays private.
     let mode = fs::metadata(archive)?.permissions().mode() & 0o777;
-    by_program(request, archive, rar, password, control)?;
+    let work = Work::new(archive)?;
+    by_program(request, archive, &work.0, rar, password, control)?;
+    drop(work);
     fs::set_permissions(archive, fs::Permissions::from_mode(mode))?;
     Ok(())
 }
 
+/// A hidden folder beside the archive for the program to write the new one in: a program
+/// killed on cancel leaves its half-written file there, and the folder goes with it.
+struct Work(PathBuf);
+
+impl Work {
+    fn new(archive: &Path) -> Result<Self, Error> {
+        let mut path = create::partial_path(archive).into_os_string();
+        path.push(".work");
+        let path = PathBuf::from(path);
+        fs::create_dir(&path)?;
+        Ok(Work(path))
+    }
+}
+
+impl Drop for Work {
+    fn drop(&mut self) {
+        // Nothing to report: the folder is ours and only ever holds a partial archive.
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 /// 7z and RAR: changed by their own programs.
-fn by_program(request: &Request, archive: &Path, rar: bool, password: Option<&str>, control: &Control) -> Result<(), Error> {
+fn by_program(request: &Request, archive: &Path, work: &Path, rar: bool, password: Option<&str>, control: &Control) -> Result<(), Error> {
+    if rar && !rar::available() {
+        return Err(Error::Unsupported);
+    }
+    if let (Change::Add { .. }, Some(password)) = (&request.change, password) {
+        sevenzip::check_password(archive, password, control)?;
+    }
     if rar {
-        if !rar::available() {
-            return Err(Error::Unsupported);
-        }
         return match &request.change {
-            Change::Add { sources, into } => rar::add(archive, sources, into, password, control),
-            Change::Delete { names } => rar::delete(archive, names, password, control),
-            Change::Rename { moves } => rar::rename(archive, moves, password, control),
+            Change::Add { sources, into } => rar::add(archive, work, sources, into, password, control),
+            Change::Delete { names } => rar::delete(archive, work, names, password, control),
+            Change::Rename { moves } => rar::rename(archive, work, moves, password, control),
         };
     }
     match &request.change {
         Change::Add { sources, into } => {
-            sevenzip::add(archive, sources, into, password, request.hide_names, control)
+            sevenzip::add(archive, work, sources, into, password, request.hide_names, control)
         }
-        Change::Delete { names } => sevenzip::delete(archive, names, password, request.hide_names, control),
-        Change::Rename { moves } => sevenzip::rename(archive, moves, password, request.hide_names, control),
+        Change::Delete { names } => sevenzip::delete(archive, work, names, password, request.hide_names, control),
+        Change::Rename { moves } => sevenzip::rename(archive, work, moves, password, request.hide_names, control),
     }
 }
 

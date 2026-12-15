@@ -67,9 +67,10 @@ pub fn create(
 }
 
 /// Adds `sources` to an existing RAR archive, under the folder `into` (empty for the top).
-pub fn add(archive: &Path, sources: &[PathBuf], into: &str, password: Option<&str>, control: &Control) -> Result<(), Error> {
+pub fn add(archive: &Path, work: &Path, sources: &[PathBuf], into: &str, password: Option<&str>, control: &Control) -> Result<(), Error> {
     let mut command = command();
     command.args(["a", "-ep1", "-ol", "-y"]);
+    command.arg(super::sevenzip::work_switch(work));
     if !into.is_empty() {
         command.arg(format!("-ap{into}"));
     }
@@ -82,9 +83,10 @@ pub fn add(archive: &Path, sources: &[PathBuf], into: &str, password: Option<&st
 }
 
 /// Deletes `names` (paths inside the archive) from a RAR archive.
-pub fn delete(archive: &Path, names: &[String], password: Option<&str>, control: &Control) -> Result<(), Error> {
+pub fn delete(archive: &Path, work: &Path, names: &[String], password: Option<&str>, control: &Control) -> Result<(), Error> {
     let mut command = command();
     command.args(["d", "-y"]);
+    command.arg(super::sevenzip::work_switch(work));
     if password.is_some() {
         command.arg("-p");
     }
@@ -94,9 +96,10 @@ pub fn delete(archive: &Path, names: &[String], password: Option<&str>, control:
 }
 
 /// Renames or moves entries of a RAR archive, each (from, to) a pair of paths inside it.
-pub fn rename(archive: &Path, moves: &[(String, String)], password: Option<&str>, control: &Control) -> Result<(), Error> {
+pub fn rename(archive: &Path, work: &Path, moves: &[(String, String)], password: Option<&str>, control: &Control) -> Result<(), Error> {
     let mut command = command();
     command.args(["rn", "-y"]);
+    command.arg(super::sevenzip::work_switch(work));
     if password.is_some() {
         command.arg("-p");
     }

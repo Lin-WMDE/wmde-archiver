@@ -272,6 +272,18 @@ fn cycle(kind: Type, password: Option<&str>, hide_names: bool) {
         assert_eq!(fs::read(&archive).unwrap(), before, "{}", subject.label("refused"));
         subject.holds("refused", &start);
     }
+    // Adding under a wrong password is refused too: the new files would need another
+    // password than the old ones.
+    if let Some(password) = password {
+        let before = fs::read(&archive).unwrap();
+        let extra = temp.join("extra.txt");
+        fs::write(&extra, b"extra").unwrap();
+        let add = Change::Add { sources: vec![extra], into: String::new() };
+        let wrong = change(&archive, add, Some(&format!("{password}x")), hide_names);
+        assert!(matches!(wrong, Err(Error::WrongPassword)), "{}: {wrong:?}", subject.label("add, wrong password"));
+        assert_eq!(fs::read(&archive).unwrap(), before, "{}", subject.label("add, wrong password"));
+        subject.holds("add refused", &start);
+    }
 
     // A cancelled change leaves the archive as it was, to the byte.
     let before = fs::read(&archive).unwrap();
@@ -705,4 +717,65 @@ fn rar_read() {
         &["docs/", "docs/a.txt", "top.txt"],
         &[("docs/a.txt", b"alpha"), ("top.txt", b"top level")],
     );
+}
+
+/// A change cancelled while the program is at work on a big archive: the program is killed,
+/// the archive stays as it was, and nothing the program was writing stays beside it.
+#[test]
+fn seven_zip_cancelled_midway() {
+    if !Type::SevenZip.ready() {
+        return;
+    }
+    let temp = Temp::new("cancel7z");
+    let src = temp.join("src");
+    fs::create_dir_all(&src).unwrap();
+    // Noise does not compress, so rewriting the solid block takes a while.
+    let mut state = 0x2545_F491_4F6C_DD1Du64;
+    let noise: Vec<u8> = (0..32 << 20)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state.to_le_bytes()[3]
+        })
+        .collect();
+    fs::write(src.join("noise.bin"), &noise).unwrap();
+    fs::write(src.join("small.txt"), b"small").unwrap();
+    fs::create_dir(temp.join("shelf")).unwrap();
+    let archive = temp.join("shelf/big.7z");
+    pack(&[src.join("noise.bin"), src.join("small.txt")], &archive, Format::SevenZip, Level::Fast, None, false).unwrap();
+    let before = fs::read(&archive).unwrap();
+
+    let control = Control::default();
+    let request = edit::Request {
+        archive: archive.clone(),
+        change: Change::Delete { names: vec!["small.txt".into()] },
+        password: None,
+        code_page: None,
+        hide_names: false,
+    };
+    // Cancelled as soon as the program has begun writing the new archive.
+    let writing = || {
+        fs::read_dir(temp.join("shelf")).unwrap().any(|item| {
+            let path = item.unwrap().path();
+            path.is_dir() && fs::read_dir(&path).is_ok_and(|mut inside| inside.next().is_some())
+        })
+    };
+    let result = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let started = std::time::Instant::now();
+            while !writing() && started.elapsed() < std::time::Duration::from_secs(20) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            control.cancel();
+        });
+        edit::apply(&request, &control)
+    });
+    assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+    assert!(fs::read(&archive).unwrap() == before, "the archive changed");
+    let beside: Vec<_> = fs::read_dir(temp.join("shelf"))
+        .unwrap()
+        .map(|item| item.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(beside, ["big.7z"], "left beside the archive");
 }
