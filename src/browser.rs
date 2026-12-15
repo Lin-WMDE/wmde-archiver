@@ -804,9 +804,11 @@ impl Browser {
                     // drags nothing.
                     .apply(widget::mouse_area)
                     .on_press(Message::ListPress);
-                // The selected rows drag out of the window as a copy; see `drag`.
+                // The selected rows drag out of the window; see `drag`. Nothing ever leaves the
+                // archive: a target that takes only a move - the terminal - moves the cache
+                // copy, and the file manager asks the archiver to unpack either way.
                 let mut source = DndSource::<Message, DragOut>::with_id(list, widget::Id::new("archive-rows"))
-                    .action(DndAction::Copy)
+                    .action(DndAction::Copy | DndAction::Move)
                     .on_start(Some(Message::DragStart));
                 if let Some(drag) = drag {
                     let icon = RcElementWrapper::new(self.drag_icon());
