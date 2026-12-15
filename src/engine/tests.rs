@@ -682,3 +682,45 @@ fn seven_zip_takes_additions_and_deletions() {
     change(&archive, Change::Delete { names: vec!["album".into()] }, Some("ключ"), true).unwrap();
     assert_eq!(paths(&archive, Some("ключ")), ["extra.txt", "readme.txt"]);
 }
+
+#[test]
+fn zip_and_tar_rename_and_move() {
+    let temp = Temp::new("rename");
+    let sources = source_tree(&temp);
+    for format in [Format::Zip, Format::TarGz] {
+        let archive = temp.join(&format!("rename{}", format.extension()));
+        pack(&sources, &archive, format, Level::Normal, None, false).unwrap();
+
+        // A file renamed in place, then a folder with everything under it.
+        change(&archive, Change::Rename { moves: vec![("readme.txt".into(), "прочитай.txt".into())] }, None, false).unwrap();
+        change(&archive, Change::Rename { moves: vec![("album".into(), "фото".into())] }, None, false).unwrap();
+        assert_eq!(paths(&archive, None), ["прочитай.txt", "фото", "фото/cover", "фото/photo.txt"], "{format:?}");
+
+        // A move into another folder.
+        change(&archive, Change::Rename { moves: vec![("прочитай.txt".into(), "фото/прочитай.txt".into())] }, None, false).unwrap();
+        assert_eq!(paths(&archive, None), ["фото", "фото/cover", "фото/photo.txt", "фото/прочитай.txt"], "{format:?}");
+
+        let out = temp.join(&format!("rename-out-{}", format.key()));
+        unpack(&archive, &out, None, false).unwrap();
+        assert_eq!(fs::read(out.join("фото/прочитай.txt")).unwrap(), b"read me");
+        assert_eq!(fs::read_link(out.join("фото/cover")).unwrap(), Path::new("photo.txt"));
+        assert!(fs::read_dir(&temp.0).unwrap().all(|i| !i.unwrap().file_name().to_string_lossy().starts_with(".wmde-archiver")));
+    }
+}
+
+#[test]
+fn seven_zip_renames_and_moves() {
+    if seven_zip().is_none() {
+        return;
+    }
+    let temp = Temp::new("rename7z");
+    let sources = source_tree(&temp);
+    let archive = temp.join("rename.7z");
+    pack(&sources, &archive, Format::SevenZip, Level::Fast, Some("ключ"), true).unwrap();
+
+    change(&archive, Change::Rename { moves: vec![("album".into(), "фото".into())] }, Some("ключ"), true).unwrap();
+    change(&archive, Change::Rename { moves: vec![("readme.txt".into(), "фото/readme.txt".into())] }, Some("ключ"), true).unwrap();
+    // The names are still hidden.
+    assert!(matches!(super::list(&archive, None, None), Err(Error::PasswordRequired)));
+    assert_eq!(paths(&archive, Some("ключ")), ["фото", "фото/cover", "фото/photo.txt", "фото/readme.txt"]);
+}

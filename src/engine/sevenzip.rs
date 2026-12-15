@@ -263,6 +263,26 @@ pub fn delete(
     strict(&run, password)
 }
 
+/// Renames or moves entries, each (from, to) a pair of paths inside the archive. `rn` takes a
+/// folder with everything under it and makes the folders a new path needs.
+pub fn rename(
+    archive: &Path,
+    moves: &[(String, String)],
+    password: Option<&str>,
+    hide_names: bool,
+    control: &Control,
+) -> Result<(), Error> {
+    let mut command = command();
+    command.args(["rn", "-bso0", "-bsp1", "-spd", "-y"]);
+    secret(&mut command, password, hide_names);
+    command.arg("--").arg(archive);
+    for (from, to) in moves {
+        command.arg(from).arg(to);
+    }
+    let run = run(command, password, Some(control), true)?;
+    strict(&run, password)
+}
+
 /// Adds `sources` under the folder `into` of the archive (empty for the top).
 ///
 /// 7z names an added file after its last path component and has no switch to put it

@@ -93,6 +93,21 @@ pub fn delete(archive: &Path, names: &[String], password: Option<&str>, control:
     judge(&run)
 }
 
+/// Renames or moves entries of a RAR archive, each (from, to) a pair of paths inside it.
+pub fn rename(archive: &Path, moves: &[(String, String)], password: Option<&str>, control: &Control) -> Result<(), Error> {
+    let mut command = command();
+    command.args(["rn", "-y"]);
+    if password.is_some() {
+        command.arg("-p");
+    }
+    command.arg("--").arg(archive);
+    for (from, to) in moves {
+        command.arg(from).arg(to);
+    }
+    let run = tool::run(command, &input(password), Some(control), true)?;
+    judge(&run)
+}
+
 /// rar's exit codes: 0 done, 1 a warning (a file it could not read), 11 a wrong password,
 /// 255 stopped; anything else is an error worth showing as it is.
 fn judge(run: &Run) -> Result<(), Error> {
