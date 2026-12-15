@@ -44,29 +44,39 @@ pub struct Request {
 
 pub fn apply(request: &Request, control: &Control) -> Result<(), Error> {
     let password = request.password.as_deref().filter(|password| !password.is_empty());
-    match format::backend_for(&request.archive)? {
-        Backend::Libarchive => rewrite(request, password, control),
-        Backend::SevenZip if format::is_rar(&request.archive)? => {
-            if !rar::available() {
-                return Err(Error::Unsupported);
-            }
-            match &request.change {
-                Change::Add { sources, into } => rar::add(&request.archive, sources, into, password, control),
-                Change::Delete { names } => rar::delete(&request.archive, names, password, control),
-                Change::Rename { moves } => rar::rename(&request.archive, moves, password, control),
-            }
+    let rar = match format::backend_for(&request.archive)? {
+        Backend::Libarchive => return rewrite(request, password, control),
+        Backend::SevenZip => format::is_rar(&request.archive)?,
+    };
+    // The file itself, not a link to it: the programs would put the new archive in place of
+    // the link and leave the file as it was.
+    let archive = &fs::canonicalize(&request.archive)?;
+    // They also write the new archive with the default mode; it gets the old one back, so a
+    // private archive stays private.
+    let mode = fs::metadata(archive)?.permissions().mode() & 0o777;
+    by_program(request, archive, rar, password, control)?;
+    fs::set_permissions(archive, fs::Permissions::from_mode(mode))?;
+    Ok(())
+}
+
+/// 7z and RAR: changed by their own programs.
+fn by_program(request: &Request, archive: &Path, rar: bool, password: Option<&str>, control: &Control) -> Result<(), Error> {
+    if rar {
+        if !rar::available() {
+            return Err(Error::Unsupported);
         }
-        Backend::SevenZip => match &request.change {
-            Change::Add { sources, into } => {
-                sevenzip::add(&request.archive, sources, into, password, request.hide_names, control)
-            }
-            Change::Delete { names } => {
-                sevenzip::delete(&request.archive, names, password, request.hide_names, control)
-            }
-            Change::Rename { moves } => {
-                sevenzip::rename(&request.archive, moves, password, request.hide_names, control)
-            }
-        },
+        return match &request.change {
+            Change::Add { sources, into } => rar::add(archive, sources, into, password, control),
+            Change::Delete { names } => rar::delete(archive, names, password, control),
+            Change::Rename { moves } => rar::rename(archive, moves, password, control),
+        };
+    }
+    match &request.change {
+        Change::Add { sources, into } => {
+            sevenzip::add(archive, sources, into, password, request.hide_names, control)
+        }
+        Change::Delete { names } => sevenzip::delete(archive, names, password, request.hide_names, control),
+        Change::Rename { moves } => sevenzip::rename(archive, moves, password, request.hide_names, control),
     }
 }
 
