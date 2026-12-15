@@ -278,7 +278,7 @@ impl Form {
             controls = controls.push(widget::text::caption(error.clone()));
         }
 
-        widget::dialog()
+        sheet()
             .title(fl!("create-title"))
             .control(controls)
             .primary_action(
@@ -709,7 +709,7 @@ impl Job {
         if wrong {
             control = control.push(widget::text::caption(fl!("password-wrong")));
         }
-        widget::dialog()
+        sheet()
             .title(fl!("password-title"))
             .body(fl!("password-body", archive = self.archive_name()))
             .control(control)
@@ -743,11 +743,125 @@ impl Job {
         };
         // Bounded, not filled: the dialog takes the height of what it holds, and a scrollable
         // asked to fill that collapses to nothing.
-        widget::dialog()
+        sheet()
             .title(title)
             .control(widget::container(widget::scrollable(lines)).max_height(220.0))
             .primary_action(widget::button::standard(fl!("close")).on_press(Message::Close))
             .into()
+    }
+}
+
+/// A question or the form, filling the progress window.
+///
+/// The layout of libcosmic's `widget::dialog` - title, text, controls, then the buttons - without
+/// its card: the dialog is drawn to float over a window, with a background, a frame and a shadow
+/// of its own, and inside a window of its own that card showed as a panel with bands of window
+/// around it. Here the content lies on the window itself, and the buttons stand at its bottom.
+fn sheet<'a>() -> Sheet<'a> {
+    Sheet {
+        title: None,
+        body: None,
+        controls: Vec::new(),
+        primary: None,
+        secondary: None,
+        tertiary: None,
+    }
+}
+
+struct Sheet<'a> {
+    title: Option<String>,
+    body: Option<String>,
+    controls: Vec<Element<'a, Message>>,
+    primary: Option<Element<'a, Message>>,
+    secondary: Option<Element<'a, Message>>,
+    tertiary: Option<Element<'a, Message>>,
+}
+
+impl<'a> Sheet<'a> {
+    fn title(mut self, title: String) -> Self {
+        self.title = Some(title);
+        self
+    }
+
+    fn body(mut self, body: String) -> Self {
+        self.body = Some(body);
+        self
+    }
+
+    fn control(mut self, control: impl Into<Element<'a, Message>>) -> Self {
+        self.controls.push(control.into());
+        self
+    }
+
+    fn primary_action(mut self, button: impl Into<Element<'a, Message>>) -> Self {
+        self.primary = Some(button.into());
+        self
+    }
+
+    fn secondary_action(mut self, button: impl Into<Element<'a, Message>>) -> Self {
+        self.secondary = Some(button.into());
+        self
+    }
+
+    fn tertiary_action(mut self, button: impl Into<Element<'a, Message>>) -> Self {
+        self.tertiary = Some(button.into());
+        self
+    }
+}
+
+impl<'a> From<Sheet<'a>> for Element<'a, Message> {
+    fn from(sheet: Sheet<'a>) -> Self {
+        let cosmic::cosmic_theme::Spacing {
+            space_l,
+            space_m,
+            space_s,
+            space_xxs,
+            ..
+        } = cosmic::theme::spacing();
+        // The dialog's own spacing: the text right under the title, the controls apart.
+        let mut content = widget::column::with_capacity(2 + 2 * sheet.controls.len());
+        let mut gap = None;
+        if let Some(title) = sheet.title {
+            content = content.push(widget::text::title3(title));
+            gap = Some(space_xxs);
+        }
+        if let Some(body) = sheet.body {
+            if let Some(gap) = gap {
+                content = content.push(widget::space::vertical().height(Length::Fixed(gap.into())));
+            }
+            content = content.push(widget::container(widget::scrollable(widget::text::body(body))).max_height(300.0));
+            gap = Some(space_s);
+        }
+        for control in sheet.controls {
+            if gap.is_some() {
+                content = content.push(widget::space::vertical().height(Length::Fixed(space_s.into())));
+            }
+            content = content.push(control);
+            gap = Some(space_s);
+        }
+
+        let mut buttons = widget::row::with_capacity(4).spacing(space_xxs);
+        if let Some(button) = sheet.tertiary {
+            buttons = buttons.push(button);
+        }
+        buttons = buttons.push(widget::space::horizontal());
+        if let Some(button) = sheet.secondary {
+            buttons = buttons.push(button);
+        }
+        if let Some(button) = sheet.primary {
+            buttons = buttons.push(button);
+        }
+
+        widget::column::with_children([
+            content.into(),
+            widget::space::vertical().height(Length::Fill).into(),
+            // At least the dialog's gap above the buttons, whatever the window's height.
+            widget::container(buttons).padding(cosmic::iced::Padding::default().top(f32::from(space_l))).into(),
+        ])
+        .padding(space_m)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
     }
 }
 
@@ -760,7 +874,7 @@ fn field<'a>(label: String, control: Element<'a, Message>) -> Element<'a, Messag
 
 fn conflict_view(path: &Path, for_all: bool) -> Element<'_, Message> {
     let folder = path.parent().map(file_name).unwrap_or_default();
-    widget::dialog()
+    sheet()
         .title(fl!("conflict-title", name = file_name(path)))
         .body(fl!("conflict-body", folder = folder))
         .control(
