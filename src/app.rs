@@ -915,6 +915,7 @@ impl cosmic::Application for App {
                             "drag-no-space",
                             needed = cosmic::units::size(needed),
                             free = cosmic::units::size(free),
+                            reserve = cosmic::units::size(crate::engine::disk::RESERVE),
                             folder = folder.to_string_lossy()
                         ),
                     ),
