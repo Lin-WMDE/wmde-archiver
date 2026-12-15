@@ -25,7 +25,7 @@ use cosmic::widget::about::About;
 use cosmic::widget::menu::KeyBind;
 use cosmic::widget::table::Entity;
 
-use crate::browser::{self, Browser, Column, Node, State};
+use crate::browser::{self, Browser, Column, Dropped, Node, State};
 use crate::drag::{self, DragOut, Note, Offer};
 use crate::engine::create::Step;
 use crate::engine::edit::{self, Change};
@@ -73,6 +73,15 @@ pub enum Message {
     Dropped(Vec<PathBuf>),
     DeleteConfirm,
     DeleteCancel,
+    RenameInput(String),
+    RenameConfirm,
+    RenameCancel,
+    /// A drop on a folder row or on a part of the path: the folder, inside the archive.
+    DropOn(String, Dropped),
+    /// A drag came over a folder row or a part of the path.
+    DropHover(String),
+    /// A drag left a folder row or a part of the path, or was let go there unreadable.
+    DropLeave(String),
     UnlockInput(String),
     UnlockSubmit,
     OpenFolder(String),
@@ -136,6 +145,8 @@ pub struct App {
     pending: Option<Pending>,
     /// Paths inside the archive the delete question is about.
     deleting: Option<Vec<String>>,
+    /// The rename dialog: the path inside the archive and the name typed so far.
+    renaming: Option<(String, String)>,
     /// The information dialog is open.
     info: bool,
     /// A file or folder chooser of the archive window is open. The portal opens every request
@@ -325,10 +336,126 @@ impl App {
     /// Adds files to the open folder of the archive shown.
     fn add(&mut self, files: Vec<PathBuf>) -> Task<Message> {
         let into = self.browser.as_ref().map(|browser| browser.folder.clone()).unwrap_or_default();
+        self.add_into(files, into)
+    }
+
+    /// Adds files to the folder `into` of the archive shown (empty for the top).
+    fn add_into(&mut self, files: Vec<PathBuf>, into: String) -> Task<Message> {
         if files.is_empty() {
             return Task::none();
         }
         self.change(Change::Add { sources: files, into })
+    }
+
+    /// Why the name typed in the rename dialog cannot be taken; `Some("")` when there is
+    /// nothing to say but the name is still not one to take (empty, or the old name).
+    fn rename_problem(&self) -> Option<String> {
+        let (path, input) = self.renaming.as_ref()?;
+        let name = input.trim();
+        let (parent, old) = path.rsplit_once('/').unwrap_or(("", path.as_str()));
+        if name.is_empty() || name == old {
+            return Some(String::new());
+        }
+        if name.contains('/') {
+            return Some(fl!("rename-slash"));
+        }
+        if name == "." || name == ".." {
+            return Some(fl!("rename-dots"));
+        }
+        let to = if parent.is_empty() { name.to_owned() } else { format!("{parent}/{name}") };
+        if self.browser.as_ref().is_some_and(|browser| browser.exists(&to)) {
+            return Some(fl!("rename-exists", name = name));
+        }
+        None
+    }
+
+    /// Takes the name typed in the rename dialog.
+    fn rename(&mut self) -> Task<Message> {
+        if self.rename_problem().is_some() {
+            return Task::none();
+        }
+        let Some((path, input)) = self.renaming.take() else {
+            return Task::none();
+        };
+        let to = match path.rsplit_once('/') {
+            Some((parent, _)) => format!("{parent}/{}", input.trim()),
+            None => input.trim().to_owned(),
+        };
+        self.change(Change::Rename { moves: vec![(path, to)] })
+    }
+
+    /// A drop on the folder `folder` of the archive: files from disk are added to it, the rows
+    /// of this window's own drag move into it. A drag from another archive window brings
+    /// nothing.
+    fn drop_on(&mut self, folder: String, dropped: Dropped) -> Task<Message> {
+        if let Some(browser) = self.browser.as_mut() {
+            browser.drop_hover = None;
+        }
+        match dropped {
+            Dropped::Files(files) => self.add_into(files, folder),
+            Dropped::Archive(Some((bus, token))) => {
+                let own = self
+                    .bus
+                    .as_ref()
+                    .and_then(zbus::Connection::unique_name)
+                    .is_some_and(|name| name.as_str() == bus);
+                match self.drag_offer.clone() {
+                    Some(offer) if own && offer.token == token => self.move_into(&offer, folder),
+                    _ => Task::none(),
+                }
+            }
+            Dropped::Archive(None) => Task::none(),
+        }
+    }
+
+    /// Moves the dragged rows into `folder`. Nothing is overwritten: a name already there
+    /// stops the whole move.
+    fn move_into(&mut self, offer: &Offer, folder: String) -> Task<Message> {
+        let Some(browser) = &self.browser else {
+            return Task::none();
+        };
+        // Already there.
+        if offer.base == folder {
+            return Task::none();
+        }
+        let title = fl!("move-failed-title");
+        if offer
+            .selection
+            .iter()
+            .any(|path| folder == *path || folder.strip_prefix(path.as_str()).is_some_and(|rest| rest.starts_with('/')))
+        {
+            self.notice = Some((title, fl!("move-into-itself")));
+            return Task::none();
+        }
+        let moves: Vec<(String, String)> = offer
+            .selection
+            .iter()
+            .map(|path| {
+                let name = path.rsplit('/').next().unwrap_or(path);
+                let to = if folder.is_empty() { name.to_owned() } else { format!("{folder}/{name}") };
+                (path.clone(), to)
+            })
+            .collect();
+        let taken: Vec<&str> = moves
+            .iter()
+            .filter(|(_, to)| browser.exists(to))
+            .map(|(_, to)| to.rsplit('/').next().unwrap_or(to))
+            .collect();
+        if !taken.is_empty() {
+            let place = if folder.is_empty() {
+                browser.archive_name()
+            } else {
+                folder.rsplit('/').next().unwrap_or(&folder).to_owned()
+            };
+            let names = taken.iter().map(|name| format!("«{name}»")).collect::<Vec<_>>().join(", ");
+            self.notice = Some((title, fl!("move-exists", folder = place, names = names)));
+            return Task::none();
+        }
+        if self.job.is_some() {
+            self.notice = Some((fl!("busy-title"), fl!("busy-body")));
+            return Task::none();
+        }
+        self.change(Change::Rename { moves })
     }
 
     /// Starts a change of the archive shown; nothing while a job runs or a chooser is open.
@@ -567,6 +694,15 @@ impl App {
                     self.deleting = Some(browser.selection());
                 }
             }
+            Action::Rename if state.editable && state.selected == 1 => {
+                if let Some(node) = self.browser.as_ref().and_then(Browser::selected_node) {
+                    self.renaming = Some((node.path.clone(), node.name.clone()));
+                    return Task::batch([
+                        widget::text_input::focus(rename_id()),
+                        widget::text_input::select_all(rename_id()),
+                    ]);
+                }
+            }
             _ => {}
         }
         Task::none()
@@ -575,10 +711,11 @@ impl App {
     /// A key the window did not take: a command's key, or moving through the folders.
     fn key(&mut self, key: &Key, physical: Option<&Physical>, modifiers: Modifiers) -> Task<Message> {
         // A dialog over the window takes the keys; Escape closes it, as its Close or Cancel.
-        if self.info || self.deleting.is_some() || self.notice.is_some() {
+        if self.info || self.deleting.is_some() || self.renaming.is_some() || self.notice.is_some() {
             if matches!(key, Key::Named(Named::Escape)) {
                 self.info = false;
                 self.deleting = None;
+                self.renaming = None;
                 self.notice = None;
             }
             return Task::none();
@@ -709,6 +846,7 @@ impl cosmic::Application for App {
             modifiers: Modifiers::empty(),
             pending: None,
             deleting: None,
+            renaming: None,
             info: false,
             choosing: false,
             drag_offer: None,
@@ -858,6 +996,26 @@ impl cosmic::Application for App {
                 }
             }
             Message::DeleteCancel => self.deleting = None,
+            Message::RenameInput(text) => {
+                if let Some((_, input)) = self.renaming.as_mut() {
+                    *input = text;
+                }
+            }
+            Message::RenameConfirm => return self.rename(),
+            Message::RenameCancel => self.renaming = None,
+            Message::DropOn(folder, dropped) => return self.drop_on(folder, dropped),
+            Message::DropHover(folder) => {
+                if let Some(browser) = self.browser.as_mut() {
+                    browser.drop_hover = Some(folder);
+                }
+            }
+            Message::DropLeave(folder) => {
+                if let Some(browser) = self.browser.as_mut()
+                    && browser.drop_hover.as_ref() == Some(&folder)
+                {
+                    browser.drop_hover = None;
+                }
+            }
             Message::UnlockInput(text) => {
                 if let Some(State::Locked { input, .. }) = self.browser.as_mut().map(|b| &mut b.state) {
                     *input = text;
@@ -1093,8 +1251,8 @@ impl cosmic::Application for App {
         Task::none()
     }
 
-    /// A notice, the information about the archive or the delete question, over the archive
-    /// window.
+    /// A notice, the information about the archive, the rename dialog or the delete question,
+    /// over the archive window.
     fn dialog(&self) -> Option<Element<'_, Self::Message>> {
         if let Some((title, body)) = &self.notice {
             return Some(
@@ -1107,6 +1265,31 @@ impl cosmic::Application for App {
         }
         if self.info {
             return self.browser.as_ref().and_then(Browser::info_view);
+        }
+        if let Some((_, input)) = &self.renaming {
+            let problem = self.rename_problem();
+            let mut control = widget::column::with_capacity(2)
+                .spacing(cosmic::theme::spacing().space_xxs)
+                .push(
+                    widget::text_input("", input.clone())
+                        .on_input(Message::RenameInput)
+                        .on_submit(|_| Message::RenameConfirm)
+                        .id(rename_id()),
+                );
+            if let Some(text) = problem.as_ref().filter(|text| !text.is_empty()) {
+                control = control.push(widget::text::caption(text.clone()));
+            }
+            return Some(
+                widget::dialog()
+                    .title(fl!("rename"))
+                    .control(control)
+                    .primary_action(
+                        widget::button::suggested(fl!("rename"))
+                            .on_press_maybe(problem.is_none().then_some(Message::RenameConfirm)),
+                    )
+                    .secondary_action(widget::button::standard(fl!("cancel")).on_press(Message::RenameCancel))
+                    .into(),
+            );
         }
         let names = self.deleting.as_ref()?;
         let body = match names.as_slice() {
@@ -1260,4 +1443,9 @@ pub fn run(flags: Flags) -> cosmic::iced::Result {
         settings = settings.no_main_window(true);
     }
     cosmic::app::run::<App>(settings, flags)
+}
+
+/// The name field of the rename dialog, which takes the keyboard when the dialog opens.
+fn rename_id() -> widget::Id {
+    widget::Id::new("rename")
 }

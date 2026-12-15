@@ -174,6 +174,15 @@ pub fn label(bus: &str, token: u64) -> Vec<u8> {
     format!("{bus}\n{token}\n").into_bytes()
 }
 
+/// The bus name and token of a [`label`]; `None` for anything else.
+pub fn read_label(data: &[u8]) -> Option<(String, u64)> {
+    let text = std::str::from_utf8(data).ok()?;
+    let mut lines = text.lines();
+    let bus = lines.next()?.to_owned();
+    let token = lines.next()?.parse().ok()?;
+    Some((bus, token))
+}
+
 /// Whether `size` bytes fit where `free` bytes are left, with the engine's reserve kept.
 pub fn room(free: u64, size: u64) -> bool {
     free >= size.saturating_add(disk::RESERVE)
@@ -218,6 +227,8 @@ mod tests {
     #[test]
     fn the_label_is_name_and_token_on_lines_of_their_own() {
         assert_eq!(label(":1.42", 7), b":1.42\n7\n");
+        assert_eq!(read_label(&label(":1.42", 7)), Some((":1.42".to_owned(), 7)));
+        assert_eq!(read_label(b"file:///tmp/a\r\n"), None);
     }
 
     #[test]

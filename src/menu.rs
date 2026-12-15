@@ -30,6 +30,8 @@ pub enum Action {
     Open,
     Extract,
     Test,
+    /// The one selected row, under a new name in the same folder.
+    Rename,
     Delete,
     Reload,
     CodePage(CodePage),
@@ -78,6 +80,7 @@ pub fn key_binds() -> HashMap<KeyBind, Action> {
         (bind(&[], Key::Named(Named::Enter)), Action::Open),
         (bind(&[Modifier::Ctrl], letter("e")), Action::Extract),
         (bind(&[Modifier::Ctrl], letter("t")), Action::Test),
+        (bind(&[], Key::Named(Named::F2)), Action::Rename),
         (bind(&[], Key::Named(Named::Delete)), Action::Delete),
         (bind(&[], Key::Named(Named::F5)), Action::Reload),
         (bind(&[Modifier::Ctrl], letter("a")), Action::SelectAll),
@@ -108,6 +111,7 @@ pub fn bar<'a>(core: &Core, key_binds: &HashMap<KeyBind, Action>, state: State) 
         entry(fl!("menu-add"), Action::Add, state.editable),
         entry(fl!("menu-extract"), Action::Extract, state.ready),
         entry(fl!("test"), Action::Test, state.ready),
+        entry(fl!("rename"), Action::Rename, state.editable && state.selected == 1),
         entry(fl!("delete"), Action::Delete, state.editable && state.selected > 0),
     ];
     // The code pages only mean something for names that are not UTF-8.
@@ -156,6 +160,7 @@ pub fn context(key_binds: &HashMap<KeyBind, Action>, state: State) -> Vec<menu::
         vec![
             entry(fl!("open"), Action::Open, state.ready && state.selected == 1),
             entry(fl!("menu-extract"), Action::Extract, state.ready),
+            entry(fl!("rename"), Action::Rename, state.editable && state.selected == 1),
             entry(fl!("delete"), Action::Delete, state.editable && state.selected > 0),
             menu::Item::Divider,
             entry(fl!("menu-info"), Action::Info, state.ready),

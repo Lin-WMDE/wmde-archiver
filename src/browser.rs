@@ -379,6 +379,8 @@ pub struct Browser {
     /// The folders shown so far, for Back and Forward; `at` is the one shown now.
     history: Vec<String>,
     at: usize,
+    /// The folder row or part of the path a drag is over, highlighted as a drop target.
+    pub drop_hover: Option<String>,
 }
 
 /// What the information dialog tells about the archive.
@@ -418,6 +420,7 @@ impl Browser {
             hides_names: false,
             history: vec![String::new()],
             at: 0,
+            drop_hover: None,
         }
     }
 
@@ -669,6 +672,12 @@ impl Browser {
         }
     }
 
+    /// Whether `path` (inside the archive) is an entry or a folder of it.
+    pub fn exists(&self, path: &str) -> bool {
+        let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
+        self.tree.children(parent).iter().any(|node| node.path == path)
+    }
+
     /// The paths inside the archive of the selected rows; empty when nothing is selected.
     pub fn selection(&self) -> Vec<String> {
         self.selected().map(|row| row.node.path.clone()).collect()
@@ -782,6 +791,17 @@ impl Browser {
             State::Ready => {
                 let generation = self.generation;
                 let binds = key_binds.clone();
+                // Folder rows take drops: files from disk go into the folder, rows of this
+                // window move into it.
+                let folders: HashMap<Entity, String> = self
+                    .table
+                    .iter()
+                    .filter_map(|entity| {
+                        let row = self.table.item(entity)?;
+                        row.node.folder.then(|| (entity, row.node.path.clone()))
+                    })
+                    .collect();
+                let hover = self.drop_hover.clone();
                 let list = widget::table(&self.table)
                     // The file manager's list: 32 px icons, 8 px to the name, a 28 px header.
                     .icon_size(32)
@@ -792,6 +812,10 @@ impl Browser {
                     .on_item_double_click(move |entity| Message::RowOpen(generation, entity))
                     .on_item_right_click(move |entity| Message::RowPress(generation, entity))
                     .item_context(move |_| Some(menu::context(&binds, state)))
+                    .item_wrap(move |entity, row| match folders.get(&entity) {
+                        Some(folder) => drop_target(row, folder.clone(), hover.as_ref() == Some(folder)),
+                        None => row,
+                    })
                     .on_category_left_click(Message::Sort)
                     // Without a spacing the scrollbar is drawn over the last column.
                     .apply(widget::scrollable)
@@ -822,7 +846,7 @@ impl Browser {
                 widget::dnd_destination::dnd_destination_for_data::<Dropped, Message>(source, |dropped, _| {
                     match dropped {
                         Some(Dropped::Files(paths)) => Message::Dropped(paths),
-                        Some(Dropped::Archive) | None => Message::Dropped(Vec::new()),
+                        Some(Dropped::Archive(_)) | None => Message::Dropped(Vec::new()),
                     }
                 })
                 .into()
@@ -887,12 +911,18 @@ impl Browser {
             } else {
                 widget::text::body(label)
             };
-            field = field.push(
-                widget::button::custom(text)
-                    .padding(space_xxxs)
-                    .class(cosmic::theme::Button::Link)
-                    .on_press_maybe(ready.then_some(Message::OpenFolder(folder))),
-            );
+            let crumb: Element<'_, Message> = widget::button::custom(text)
+                .padding(space_xxxs)
+                .class(cosmic::theme::Button::Link)
+                .on_press_maybe(ready.then_some(Message::OpenFolder(folder.clone())))
+                .into();
+            // A folder above the one shown takes drops as a folder row does.
+            field = field.push(if index < last && ready {
+                let lit = self.drop_hover.as_ref() == Some(&folder);
+                drop_target(crumb, folder, lit)
+            } else {
+                crumb
+            });
         }
         field = field.push(widget::space::horizontal().width(Length::Fill)).push(widget::tooltip(
             widget::button::custom(widget::icon::from_name("view-refresh-symbolic").size(16))
@@ -1025,14 +1055,50 @@ impl Browser {
     }
 }
 
+/// A folder of the archive as a drop target - a folder row or a part of the path: files from
+/// disk go into it, rows of this window move into it. Highlighted, while a drag is over it, the
+/// way the file manager highlights a folder; as a layer over the row, so a selected row shows it
+/// too.
+fn drop_target<'a>(content: Element<'a, Message>, folder: String, lit: bool) -> Element<'a, Message> {
+    let mut layer = widget::container(widget::Space::new())
+        .width(Length::Fill)
+        .height(Length::Fill);
+    if lit {
+        layer = layer.class(cosmic::theme::Container::custom(|theme| {
+            let accent = theme.cosmic().accent_color();
+            let mut fill = accent;
+            fill.alpha = 0.2;
+            widget::container::Style {
+                background: Some(cosmic::iced::Background::Color(fill.into())),
+                border: Border {
+                    color: accent.into(),
+                    width: 1.0,
+                    radius: theme.cosmic().radius_s().into(),
+                },
+                ..Default::default()
+            }
+        }));
+    }
+    let content = cosmic::iced::widget::Stack::with_children([content, layer.into()]);
+    let (enter, leave) = (folder.clone(), folder.clone());
+    widget::dnd_destination::DndDestination::for_data::<Dropped>(content, move |dropped, _| match dropped {
+        Some(dropped) => Message::DropOn(folder.clone(), dropped),
+        None => Message::DropLeave(folder.clone()),
+    })
+    .on_enter(move |_, _, _| Message::DropHover(enter.clone()))
+    .on_leave(move || Message::DropLeave(leave.clone()))
+    .into()
+}
+
 /// What a drop on the window brings.
 #[derive(Clone, Debug)]
 pub enum Dropped {
     /// Files, as `text/uri-list`.
     Files(Vec<PathBuf>),
-    /// Rows dragged out of an archive window, this one or another: taken first, so that a drag
-    /// of the window's own rows unpacks nothing into the cache only to be added back.
-    Archive,
+    /// Rows dragged out of an archive window, this one or another, with the bus name and token
+    /// of their drag (`drag::read_label`): taken first, so that a drag of the window's own rows
+    /// unpacks nothing into the cache only to be added back.
+    Archive(Option<(String, u64)>),
 }
 
 impl AllowedMimeTypes for Dropped {
@@ -1046,7 +1112,7 @@ impl TryFrom<(Vec<u8>, String)> for Dropped {
 
     fn try_from((data, mime): (Vec<u8>, String)) -> Result<Self, Self::Error> {
         if mime == crate::drag::MIME {
-            return Ok(Dropped::Archive);
+            return Ok(Dropped::Archive(crate::drag::read_label(&data)));
         }
         let text = std::str::from_utf8(&data)?;
         let mut paths = Vec::new();

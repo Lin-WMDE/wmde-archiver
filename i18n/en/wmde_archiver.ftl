@@ -132,6 +132,14 @@ delete-title = Delete from the archive?
 delete-one = "{$name}" will be deleted from the archive. This cannot be undone.
 delete-many = {$count} items will be deleted from the archive. This cannot be undone.
 
+rename = Rename
+rename-slash = A name cannot contain "/".
+rename-dots = "." and ".." cannot be a name.
+rename-exists = "{$name}" is already in this folder.
+move-failed-title = Cannot move
+move-into-itself = A folder cannot be moved into itself or into a folder inside it. Nothing was moved.
+move-exists = "{$folder}" already holds: {$names}. Nothing was moved.
+
 ## About
 
 about = About
