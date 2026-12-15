@@ -26,6 +26,7 @@ use cosmic::widget::menu::KeyBind;
 use cosmic::widget::table::Entity;
 
 use crate::browser::{self, Browser, Column, Node, State};
+use crate::drag::{self, DragOut, Note, Offer};
 use crate::engine::create::Step;
 use crate::engine::edit::{self, Change};
 use crate::engine::extract::{Outcome, Resolution};
@@ -76,6 +77,20 @@ pub enum Message {
     UnlockSubmit,
     OpenFolder(String),
     RowClick(u64, Entity),
+    /// The left button let go over a row: a press on a row of a selection narrows it now,
+    /// unless a drag took the press.
+    RowRelease(u64, Entity),
+    /// A press on the list away from the rows: nothing to drag.
+    ListPress,
+    /// The selection started to drag.
+    DragStart,
+    /// The window's service on the session bus is up, or could not be.
+    DropService(Option<zbus::Connection>),
+    /// The file manager asks to unpack the drag with this token into this folder.
+    ExtractTo(u64, PathBuf),
+    /// Something the drag has to tell from the clipboard thread.
+    DragNote(Note),
+    NoticeClose,
     RowOpen(u64, Entity),
     /// A right click on a row, before its context menu opens.
     RowPress(u64, Entity),
@@ -127,6 +142,17 @@ pub struct App {
     /// in a window of its own, tied to no parent, so the window holds back its commands
     /// itself until the answer comes: one chooser at a time.
     choosing: bool,
+    /// What a drag of the selection carries, made at the press on a selected row.
+    drag_offer: Option<Offer>,
+    /// A press on a row of a selection of several, waiting for the release to narrow it.
+    narrow: Option<(u64, Entity)>,
+    /// The connection serving `drag::Service`, kept for as long as the window lives; its
+    /// unique name goes into every drag.
+    bus: Option<zbus::Connection>,
+    /// Where the clipboard thread sends what a drag has to tell.
+    notes: tokio::sync::mpsc::UnboundedSender<Note>,
+    /// A message over the window: a title and a text.
+    notice: Option<(String, String)>,
     key_binds: HashMap<KeyBind, Action>,
     about: About,
 }
@@ -549,10 +575,11 @@ impl App {
     /// A key the window did not take: a command's key, or moving through the folders.
     fn key(&mut self, key: &Key, physical: Option<&Physical>, modifiers: Modifiers) -> Task<Message> {
         // A dialog over the window takes the keys; Escape closes it, as its Close or Cancel.
-        if self.info || self.deleting.is_some() {
+        if self.info || self.deleting.is_some() || self.notice.is_some() {
             if matches!(key, Key::Named(Named::Escape)) {
                 self.info = false;
                 self.deleting = None;
+                self.notice = None;
             }
             return Task::none();
         }
@@ -582,6 +609,56 @@ impl App {
             _ => {}
         }
         Task::none()
+    }
+
+    /// The data a drag of the selection carries now; `None` when nothing can be dragged.
+    fn drag_out(&self) -> Option<DragOut> {
+        let browser = self.browser.as_ref()?;
+        let offer = self.drag_offer.clone()?;
+        // An offer made for another selection is stale: the rows changed under it.
+        if self.job.is_some() || self.choosing || offer.selection != browser.selection() {
+            return None;
+        }
+        let bus = self
+            .bus
+            .as_ref()
+            .and_then(zbus::Connection::unique_name)
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        Some(DragOut::new(
+            bus,
+            offer,
+            browser.archive.clone(),
+            browser.password.clone(),
+            browser.code_page(),
+            self.notes.clone(),
+        ))
+    }
+
+    /// The file manager took a drag of the selection into `folder`: unpack it there, as
+    /// Unpack to does, with the questions in the progress window.
+    fn extract_to(&mut self, token: u64, folder: PathBuf) -> Task<Message> {
+        let (Some(offer), Some(browser)) = (&self.drag_offer, &self.browser) else {
+            return Task::none();
+        };
+        if offer.token != token {
+            tracing::warn!("a drop asked for a drag that is not this window's last");
+            return Task::none();
+        }
+        if self.job.is_some() {
+            self.notice = Some((fl!("busy-title"), fl!("busy-body")));
+            return Task::none();
+        }
+        let job = Job::unpack_selection(
+            browser.archive.clone(),
+            folder,
+            offer.selection.clone(),
+            offer.base.clone(),
+            browser.password.clone(),
+            browser.code_page(),
+            false,
+        );
+        self.start_job(job)
     }
 
     fn empty_view(&self) -> Element<'_, Message> {
@@ -621,6 +698,7 @@ impl cosmic::Application for App {
 
     fn init(mut core: Core, flags: Self::Flags) -> (Self, Task<Self::Message>) {
         core.window.title_bar = cosmic::app::TitleBar::Normal;
+        let (notes_tx, mut notes_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut app = App {
             core,
             browser: None,
@@ -633,6 +711,11 @@ impl cosmic::Application for App {
             deleting: None,
             info: false,
             choosing: false,
+            drag_offer: None,
+            narrow: None,
+            bus: None,
+            notes: notes_tx,
+            notice: None,
             key_binds: menu::key_binds(),
             about: About::default()
                 .name(fl!("app-title"))
@@ -658,7 +741,27 @@ impl cosmic::Application for App {
                     }
                     None => Task::none(),
                 };
-                Task::batch([app.retitle(), load])
+                // The drop service and the two channels that bring its calls and the drag's
+                // notes into the window.
+                let (requests_tx, mut requests_rx) = tokio::sync::mpsc::unbounded_channel();
+                let serve = cosmic::task::future(async move {
+                    match drag::serve(requests_tx).await {
+                        Ok(connection) => Message::DropService(Some(connection)),
+                        Err(error) => {
+                            tracing::error!("no drop service on the session bus: {error}");
+                            Message::DropService(None)
+                        }
+                    }
+                });
+                let requests = cosmic::task::stream(cosmic::iced::futures::stream::poll_fn(move |context| {
+                    requests_rx
+                        .poll_recv(context)
+                        .map(|request| request.map(|(token, folder)| Message::ExtractTo(token, folder)))
+                }));
+                let notes = cosmic::task::stream(cosmic::iced::futures::stream::poll_fn(move |context| {
+                    notes_rx.poll_recv(context).map(|note| note.map(Message::DragNote))
+                }));
+                Task::batch([app.retitle(), load, serve, requests, notes])
             }
             Flags::Job(mut job) => {
                 app.standalone = true;
@@ -777,9 +880,48 @@ impl cosmic::Application for App {
             Message::RowClick(generation, entity) => {
                 let (ctrl, shift) = (self.modifiers.control(), self.modifiers.shift());
                 if let Some(browser) = self.browser.as_mut() {
-                    browser.click(generation, entity, ctrl, shift);
+                    // A plain press on a row of a selection of several keeps the selection for
+                    // a drag; the release narrows it if no drag took the press.
+                    if !ctrl && !shift && browser.is_selected(generation, entity) && browser.selected_count() > 1 {
+                        self.narrow = Some((generation, entity));
+                    } else {
+                        self.narrow = None;
+                        browser.click(generation, entity, ctrl, shift);
+                    }
+                    // Only a press on a selected row drags.
+                    self.drag_offer = browser.is_selected(generation, entity).then(|| browser.offer()).flatten();
                 }
             }
+            Message::RowRelease(generation, entity) => {
+                if self.narrow.take() == Some((generation, entity))
+                    && let Some(browser) = self.browser.as_mut()
+                {
+                    browser.click(generation, entity, false, false);
+                    self.drag_offer = browser.offer();
+                }
+            }
+            Message::ListPress => {
+                self.narrow = None;
+                self.drag_offer = None;
+            }
+            Message::DragStart => self.narrow = None,
+            Message::DropService(connection) => self.bus = connection,
+            Message::ExtractTo(token, folder) => return self.extract_to(token, folder),
+            Message::DragNote(note) => {
+                self.notice = Some(match note {
+                    Note::NoSpace { needed, free, folder } => (
+                        fl!("drag-no-space-title"),
+                        fl!(
+                            "drag-no-space",
+                            needed = cosmic::units::size(needed),
+                            free = cosmic::units::size(free),
+                            folder = folder.to_string_lossy()
+                        ),
+                    ),
+                    Note::Failed(reason) => (fl!("drag-failed-title"), reason),
+                });
+            }
+            Message::NoticeClose => self.notice = None,
             Message::RowOpen(generation, entity) => {
                 if let Some(node) = self.browser.as_ref().and_then(|b| b.node(generation, entity)).cloned() {
                     return self.activate(node);
@@ -950,8 +1092,18 @@ impl cosmic::Application for App {
         Task::none()
     }
 
-    /// The information about the archive or the delete question, over the archive window.
+    /// A notice, the information about the archive or the delete question, over the archive
+    /// window.
     fn dialog(&self) -> Option<Element<'_, Self::Message>> {
+        if let Some((title, body)) = &self.notice {
+            return Some(
+                widget::dialog()
+                    .title(title.clone())
+                    .body(body.clone())
+                    .primary_action(widget::button::standard(fl!("close")).on_press(Message::NoticeClose))
+                    .into(),
+            );
+        }
         if self.info {
             return self.browser.as_ref().and_then(Browser::info_view);
         }
@@ -972,7 +1124,7 @@ impl cosmic::Application for App {
 
     fn view(&self) -> Element<'_, Self::Message> {
         match &self.browser {
-            Some(browser) => browser.view(&self.key_binds, self.menu_state()),
+            Some(browser) => browser.view(&self.key_binds, self.menu_state(), self.drag_out()),
             None => self.empty_view(),
         }
     }

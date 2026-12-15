@@ -13,16 +13,18 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::SystemTime;
 
 use cosmic::iced::alignment::{Horizontal, Vertical};
+use cosmic::iced::clipboard::dnd::DndAction;
 use cosmic::iced::clipboard::mime::AllowedMimeTypes;
 use cosmic::iced::{Alignment, Border, Length};
 use cosmic::prelude::*;
 use cosmic::widget::icon::IconFallback;
 use cosmic::widget::menu::KeyBind;
 use cosmic::widget::table::{self, Entity, ItemCategory, ItemInterface};
-use cosmic::widget::{self, Icon};
+use cosmic::widget::{self, DndSource, Icon, RcElementWrapper, Widget};
 use gio::prelude::*;
 
 use crate::app::Message;
+use crate::drag::{DragOut, Offer};
 use crate::engine::{self, CodePage, Entry, Error, Kind, Listing};
 use crate::fl;
 use crate::menu::{self, Action};
@@ -676,6 +678,45 @@ impl Browser {
         self.selected().count()
     }
 
+    /// Whether the row is selected in the table it was clicked on.
+    pub fn is_selected(&self, generation: u64, entity: Entity) -> bool {
+        generation == self.generation && self.table.is_active(entity)
+    }
+
+    /// What a drag of the selection offers now; `None` with nothing selected.
+    pub fn offer(&self) -> Option<Offer> {
+        if !self.is_ready() {
+            return None;
+        }
+        let rows: Vec<&Row> = self.selected().collect();
+        if rows.is_empty() {
+            return None;
+        }
+        // A folder's size is what it holds, so the sum is what the selection unpacks to.
+        let size = rows.iter().map(|row| row.node.size.unwrap_or(0)).sum();
+        let selection = rows.iter().map(|row| row.node.path.clone()).collect();
+        Some(Offer::new(selection, self.folder.clone(), size))
+    }
+
+    /// What follows the pointer while the selection is dragged: the icon of the first row and
+    /// its name, or how many there are.
+    fn drag_icon(&self) -> Element<'static, ()> {
+        let rows: Vec<&Row> = self.selected().collect();
+        let label = match rows.as_slice() {
+            [only] => only.node.name.clone(),
+            many => fl!("drag-items", count = many.len()),
+        };
+        let mut row = widget::row::with_capacity(2)
+            .spacing(cosmic::theme::spacing().space_xxs)
+            .align_y(Alignment::Center);
+        if let Some(first) = rows.first() {
+            row = row.push(first.icon.clone());
+        }
+        widget::container(row.push(widget::text::body(label)))
+            .padding(cosmic::theme::spacing().space_xxs)
+            .into()
+    }
+
     pub fn is_ready(&self) -> bool {
         matches!(self.state, State::Ready)
     }
@@ -702,7 +743,14 @@ impl Browser {
         })
     }
 
-    pub fn view(&self, key_binds: &HashMap<KeyBind, Action>, state: menu::State) -> Element<'_, Message> {
+    /// The window's body. `drag` is the data a drag from the selected rows carries; `None`
+    /// keeps the rows from being dragged.
+    pub fn view(
+        &self,
+        key_binds: &HashMap<KeyBind, Action>,
+        state: menu::State,
+        drag: Option<DragOut>,
+    ) -> Element<'_, Message> {
         let spacing = cosmic::theme::spacing();
         let body: Element<'_, Message> = match &self.state {
             State::Loading => centered(fl!("loading")),
@@ -740,6 +788,7 @@ impl Browser {
                     .icon_spacing(spacing.space_xxs)
                     .header_height(28.0)
                     .on_item_left_click(move |entity| Message::RowClick(generation, entity))
+                    .on_item_left_release(move |entity| Message::RowRelease(generation, entity))
                     .on_item_double_click(move |entity| Message::RowOpen(generation, entity))
                     .on_item_right_click(move |entity| Message::RowPress(generation, entity))
                     .item_context(move |_| Some(menu::context(&binds, state)))
@@ -750,10 +799,29 @@ impl Browser {
                     .width(Length::Fill)
                     .height(Length::Fill)
                     .apply(widget::container)
-                    .padding([0, spacing.space_xxs]);
-                // Files dropped anywhere on the list go into the folder it shows.
-                widget::dnd_destination::dnd_destination_for_data::<Dropped, Message>(list, |dropped, _| {
-                    Message::Dropped(dropped.map(|dropped| dropped.0).unwrap_or_default())
+                    .padding([0, spacing.space_xxs])
+                    // A press away from the rows - the rows take their own presses first -
+                    // drags nothing.
+                    .apply(widget::mouse_area)
+                    .on_press(Message::ListPress);
+                // The selected rows drag out of the window as a copy; see `drag`.
+                let mut source = DndSource::<Message, DragOut>::with_id(list, widget::Id::new("archive-rows"))
+                    .action(DndAction::Copy)
+                    .on_start(Some(Message::DragStart));
+                if let Some(drag) = drag {
+                    let icon = RcElementWrapper::new(self.drag_icon());
+                    source = source.drag_content(move || drag.clone()).drag_icon(move |_| {
+                        let state = Widget::<(), _, _>::state(&icon);
+                        (Element::from(icon.clone()), state, cosmic::iced::Vector::ZERO)
+                    });
+                }
+                // Files dropped anywhere on the list go into the folder it shows; a drag of
+                // the window's own rows brings nothing.
+                widget::dnd_destination::dnd_destination_for_data::<Dropped, Message>(source, |dropped, _| {
+                    match dropped {
+                        Some(Dropped::Files(paths)) => Message::Dropped(paths),
+                        Some(Dropped::Archive) | None => Message::Dropped(Vec::new()),
+                    }
                 })
                 .into()
             }
@@ -955,20 +1023,29 @@ impl Browser {
     }
 }
 
-/// Files dropped on the window, as `text/uri-list`.
+/// What a drop on the window brings.
 #[derive(Clone, Debug)]
-pub struct Dropped(pub Vec<PathBuf>);
+pub enum Dropped {
+    /// Files, as `text/uri-list`.
+    Files(Vec<PathBuf>),
+    /// Rows dragged out of an archive window, this one or another: taken first, so that a drag
+    /// of the window's own rows unpacks nothing into the cache only to be added back.
+    Archive,
+}
 
 impl AllowedMimeTypes for Dropped {
     fn allowed() -> Cow<'static, [String]> {
-        Cow::Owned(vec!["text/uri-list".to_owned()])
+        Cow::Owned(vec![crate::drag::MIME.to_owned(), "text/uri-list".to_owned()])
     }
 }
 
 impl TryFrom<(Vec<u8>, String)> for Dropped {
     type Error = Box<dyn std::error::Error>;
 
-    fn try_from((data, _): (Vec<u8>, String)) -> Result<Self, Self::Error> {
+    fn try_from((data, mime): (Vec<u8>, String)) -> Result<Self, Self::Error> {
+        if mime == crate::drag::MIME {
+            return Ok(Dropped::Archive);
+        }
         let text = std::str::from_utf8(&data)?;
         let mut paths = Vec::new();
         // Comment lines start with `#`; anything but a local file is not something to add.
@@ -977,7 +1054,7 @@ impl TryFrom<(Vec<u8>, String)> for Dropped {
                 paths.push(path);
             }
         }
-        Ok(Dropped(paths))
+        Ok(Dropped::Files(paths))
     }
 }
 

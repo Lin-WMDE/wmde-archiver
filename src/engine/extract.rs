@@ -47,11 +47,10 @@ pub trait Ask {
     fn conflict(&self, existing: &Path) -> Option<(Resolution, bool)>;
 }
 
-/// Asks nothing: every clash keeps both.
-#[cfg(test)]
+/// Asks nothing: every clash keeps both. For unpacking into a fresh folder, where a clash only
+/// comes from two entries of the same name.
 pub struct KeepBoth;
 
-#[cfg(test)]
 impl Ask for KeepBoth {
     fn conflict(&self, _: &Path) -> Option<(Resolution, bool)> {
         Some((Resolution::KeepBoth, true))

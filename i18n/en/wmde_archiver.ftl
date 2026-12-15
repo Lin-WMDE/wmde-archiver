@@ -138,3 +138,15 @@ about = About
 comment = Open, unpack, create and change archives
 repository = Repository
 support = Support
+
+## Dragging out of the archive window
+
+drag-items = { $count ->
+    [one] {$count} item
+   *[other] {$count} items
+}
+drag-no-space-title = Not enough space
+drag-no-space = To hand the selection to this program it has to be unpacked into "{$folder}" first: it needs {$needed}, {$free} is free. Nothing was unpacked.
+drag-failed-title = The selection could not be handed over
+busy-title = The archiver is busy
+busy-body = Wait until the current operation finishes, then drag again.

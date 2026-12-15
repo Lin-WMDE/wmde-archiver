@@ -3,6 +3,7 @@
 mod app;
 mod browser;
 mod cli;
+mod drag;
 mod engine;
 mod localize;
 mod menu;

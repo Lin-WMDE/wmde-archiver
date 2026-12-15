@@ -15,7 +15,7 @@ use super::{Error, names};
 
 /// Free space never touched by an unpack: enough for the system to keep working when an
 /// archive turns out larger than the disk.
-const RESERVE: u64 = 64 * 1024 * 1024;
+pub const RESERVE: u64 = 64 * 1024 * 1024;
 
 /// Walks `rel` under `root` making the folders that are missing. `None` when something that
 /// is not a folder stands in the way - a file, or a link - and the entry cannot be placed.
