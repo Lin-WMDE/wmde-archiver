@@ -710,14 +710,8 @@ impl App {
 
     /// A key the window did not take: a command's key, or moving through the folders.
     fn key(&mut self, key: &Key, physical: Option<&Physical>, modifiers: Modifiers) -> Task<Message> {
-        // A dialog over the window takes the keys; Escape closes it, as its Close or Cancel.
+        // Under an open dialog none of the window's keys act; Escape is `on_escape`.
         if self.info || self.deleting.is_some() || self.renaming.is_some() || self.notice.is_some() {
-            if matches!(key, Key::Named(Named::Escape)) {
-                self.info = false;
-                self.deleting = None;
-                self.renaming = None;
-                self.notice = None;
-            }
             return Task::none();
         }
         let bound = self
@@ -1324,6 +1318,16 @@ impl cosmic::Application for App {
 
     fn on_close_requested(&self, id: window::Id) -> Option<Self::Message> {
         Some(Message::WindowClosed(id))
+    }
+
+    /// Escape, and the X of the dialog's own window: the open dialog closes, as its Close or
+    /// Cancel. The dialog has a window of its own, so its keys never reach `App::key`.
+    fn on_escape(&mut self) -> Task<Self::Message> {
+        self.info = false;
+        self.deleting = None;
+        self.renaming = None;
+        self.notice = None;
+        Task::none()
     }
 
     fn subscription(&self) -> Subscription<Self::Message> {
