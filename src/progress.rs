@@ -40,7 +40,18 @@ pub const PROGRESS_APP_ID: &str = "fun.wmde.Archiver.progress";
 /// window is; no maximize, nothing to fill a screen with.
 const RUNNING_SIZE: Size = Size::new(460.0, 200.0);
 const QUESTION_SIZE: Size = Size::new(500.0, 330.0);
-const REPORT_SIZE: Size = Size::new(520.0, 420.0);
+/// The report is as tall as what it says, up to a list of [`REPORT_LIST_MAX`].
+const REPORT_WIDTH: f32 = 520.0;
+/// Past this height the report's list scrolls.
+const REPORT_LIST_MAX: f32 = 220.0;
+/// Height of a line of the report's list (`text::body` and `text::caption`).
+const LINE_HEIGHT: f32 = 17.0;
+/// Characters a line of the report's list holds before it wraps, on the short side: a line
+/// counted as wrapped when it is not leaves a little room under the list, while one counted
+/// whole when it wraps would make a short list scroll.
+const LINE_CHARS: usize = 60;
+/// The window's frame, a pixel at the top and one at the bottom.
+const FRAME: f32 = 2.0;
 const FORM_SIZE: Size = Size::new(480.0, 660.0);
 const MIN_SIZE: Size = Size::new(360.0, 170.0);
 
@@ -614,9 +625,41 @@ impl Job {
         match self.phase {
             Phase::Choosing | Phase::Running => RUNNING_SIZE,
             Phase::Password { .. } | Phase::Conflict { .. } => QUESTION_SIZE,
-            Phase::Finished => REPORT_SIZE,
+            Phase::Finished => self.report_size(),
             Phase::Form => FORM_SIZE,
         }
+    }
+
+    /// The size of the report: the title bar, the sheet's padding, its title, the list and the
+    /// buttons, as `finished_view` and `Sheet` lay them out.
+    fn report_size(&self) -> Size {
+        let cosmic::cosmic_theme::Spacing {
+            space_m,
+            space_s,
+            space_l,
+            ..
+        } = cosmic::theme::spacing();
+        let sheet = 2.0 * f32::from(space_m)
+            + HEADING_HEIGHT
+            + f32::from(space_s)
+            + list_height(&self.report_lines())
+            // The gap above the buttons, and the buttons: a text button is `space_l` tall.
+            + 2.0 * f32::from(space_l);
+        Size::new(REPORT_WIDTH, FRAME + title_bar_height() + sheet)
+    }
+
+    /// The lines of the report: each problem with the names under it, then the notice. `true`
+    /// marks a name.
+    fn report_lines(&self) -> Vec<(String, bool)> {
+        let mut lines = Vec::new();
+        for problem in &self.problems {
+            lines.push((format!("{}: {}", problem.archive, problem.text), false));
+            lines.extend(problem.names.iter().map(|name| (name.clone(), true)));
+        }
+        if let Some(notice) = &self.notice {
+            lines.push((notice.clone(), false));
+        }
+        lines
     }
 
     pub fn preset(&self) -> WindowPreset {
@@ -724,14 +767,8 @@ impl Job {
     fn finished_view(&self) -> Element<'_, Message> {
         let spacing = cosmic::theme::spacing();
         let mut lines = widget::column::with_capacity(self.problems.len()).spacing(spacing.space_xxs);
-        for problem in &self.problems {
-            lines = lines.push(widget::text::body(format!("{}: {}", problem.archive, problem.text)));
-            for name in &problem.names {
-                lines = lines.push(widget::text::caption(name.clone()));
-            }
-        }
-        if let Some(notice) = &self.notice {
-            lines = lines.push(widget::text::body(notice.clone()));
+        for (line, name) in self.report_lines() {
+            lines = lines.push(if name { widget::text::caption(line) } else { widget::text::body(line) });
         }
         let title = match self.work {
             _ if self.report_title.is_some() => self.report_title.clone().unwrap_or_default(),
@@ -741,11 +778,12 @@ impl Job {
             Work::Edit(_) => fl!("update-failed"),
             Work::Unpack { .. } => fl!("finished-title"),
         };
-        // Bounded, not filled: the dialog takes the height of what it holds, and a scrollable
-        // asked to fill that collapses to nothing.
+        // The window is sized to the list (`report_size`); the list takes what is left of it,
+        // so a line that wraps more than counted scrolls instead of pushing the buttons out.
         sheet()
             .title(title)
-            .control(widget::container(widget::scrollable(lines)).max_height(220.0))
+            .control(widget::scrollable(lines).height(Length::Fill))
+            .fill()
             .primary_action(widget::button::standard(fl!("close")).on_press(Message::Close))
             .into()
     }
@@ -762,6 +800,7 @@ fn sheet<'a>() -> Sheet<'a> {
         title: None,
         body: None,
         controls: Vec::new(),
+        fill: false,
         primary: None,
         secondary: None,
         tertiary: None,
@@ -772,6 +811,9 @@ struct Sheet<'a> {
     title: Option<String>,
     body: Option<String>,
     controls: Vec<Element<'a, Message>>,
+    /// The last control takes the height the window has left, rather than the space above
+    /// the buttons.
+    fill: bool,
     primary: Option<Element<'a, Message>>,
     secondary: Option<Element<'a, Message>>,
     tertiary: Option<Element<'a, Message>>,
@@ -790,6 +832,11 @@ impl<'a> Sheet<'a> {
 
     fn control(mut self, control: impl Into<Element<'a, Message>>) -> Self {
         self.controls.push(control.into());
+        self
+    }
+
+    fn fill(mut self) -> Self {
+        self.fill = true;
         self
     }
 
@@ -822,7 +869,7 @@ impl<'a> From<Sheet<'a>> for Element<'a, Message> {
         let mut content = widget::column::with_capacity(2 + 2 * sheet.controls.len());
         let mut gap = None;
         if let Some(title) = sheet.title {
-            content = content.push(widget::text::title3(title));
+            content = content.push(heading(title));
             gap = Some(space_xxs);
         }
         if let Some(body) = sheet.body {
@@ -852,17 +899,60 @@ impl<'a> From<Sheet<'a>> for Element<'a, Message> {
             buttons = buttons.push(button);
         }
 
-        widget::column::with_children([
-            content.into(),
-            widget::space::vertical().height(Length::Fill).into(),
-            // At least the dialog's gap above the buttons, whatever the window's height.
-            widget::container(buttons).padding(cosmic::iced::Padding::default().top(f32::from(space_l))).into(),
-        ])
-        .padding(space_m)
+        let mut sheet_column = widget::column::with_capacity(3);
+        if sheet.fill {
+            sheet_column = sheet_column.push(content.height(Length::Fill));
+        } else {
+            sheet_column = sheet_column
+                .push(content)
+                .push(widget::space::vertical().height(Length::Fill));
+        }
+        // At least the dialog's gap above the buttons, whatever the window's height.
+        sheet_column
+            .push(widget::container(buttons).padding(cosmic::iced::Padding::default().top(f32::from(space_l))))
+            .padding(space_m)
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
     }
+}
+
+/// The title of a sheet.
+fn heading<'a>(title: String) -> widget::Text<'a, cosmic::Theme, cosmic::Renderer> {
+    widget::text::title3(title)
+}
+
+/// The line height of [`heading`], for one line of it.
+const HEADING_HEIGHT: f32 = 36.0;
+
+/// The height of the report's list for `lines`, wraps counted by [`LINE_CHARS`], up to
+/// [`REPORT_LIST_MAX`].
+fn list_height(lines: &[(String, bool)]) -> f32 {
+    let gap = f32::from(cosmic::theme::spacing().space_xxs);
+    let rows: usize = lines
+        .iter()
+        .map(|(line, _)| line.chars().count().div_ceil(LINE_CHARS).max(1))
+        .sum();
+    // reason: a count of lines, far below where f32 loses whole numbers.
+    #[allow(clippy::cast_precision_loss)]
+    let height = rows as f32 * LINE_HEIGHT + lines.len().saturating_sub(1) as f32 * gap;
+    height.min(REPORT_LIST_MAX)
+}
+
+/// The height of the window's title bar, which its size includes. libcosmic's header bar is
+/// 32 and the padding above and below it: the theme's (`header_padding`), or the toolkit's
+/// for the header density when the theme leaves it unset (`HeaderBar::view`).
+fn title_bar_height() -> f32 {
+    let padding = cosmic::theme::header_padding();
+    let (top, bottom) = if padding == [0, 0, 0, 0] {
+        match cosmic::config::header_size() {
+            cosmic::cosmic_theme::Density::Compact => (3, 4),
+            _ => (7, 8),
+        }
+    } else {
+        (padding[0], padding[2])
+    };
+    32.0 + f32::from(top) + f32::from(bottom)
 }
 
 /// A labelled control of the form: the label over it.
@@ -974,4 +1064,26 @@ fn file_name(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.to_string_lossy().into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lines(texts: &[&str]) -> Vec<(String, bool)> {
+        texts.iter().map(|text| ((*text).to_owned(), false)).collect()
+    }
+
+    #[test]
+    fn the_report_list_is_as_tall_as_its_lines() {
+        let gap = f32::from(cosmic::theme::spacing().space_xxs);
+        assert_eq!(list_height(&lines(&["a.zip: no password"])), LINE_HEIGHT);
+        assert_eq!(list_height(&lines(&["one", "two", "three"])), 3.0 * LINE_HEIGHT + 2.0 * gap);
+        // A line longer than a row counts its wraps.
+        let long = "x".repeat(LINE_CHARS * 2 + 1);
+        assert_eq!(list_height(&lines(&[&long])), 3.0 * LINE_HEIGHT);
+        // A long list stops where it starts to scroll.
+        let many = vec!["name"; 100];
+        assert_eq!(list_height(&lines(&many)), REPORT_LIST_MAX);
+    }
 }
