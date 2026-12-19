@@ -98,7 +98,9 @@ pub fn unpack(
             names::sanitize(&name, zip)
         };
         let Some(rel) = rel else {
-            skipped.push(name);
+            if !names::names_the_top(&name, zip) {
+                skipped.push(name);
+            }
             continue;
         };
         if !wanted(&rel) {

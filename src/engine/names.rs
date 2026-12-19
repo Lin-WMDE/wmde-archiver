@@ -103,6 +103,13 @@ pub fn sanitize(name: &str, backslash_separates: bool) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("/"))
 }
 
+/// Whether `name` is the folder the archive unpacks into, as the `./` that `tar -cf x.tar .`
+/// starts with: [`sanitize`] leaves nothing of it, and there is nothing to make or to refuse.
+pub fn names_the_top(name: &str, backslash_separates: bool) -> bool {
+    let separators: &[char] = if backslash_separates { &['/', '\\'] } else { &['/'] };
+    name.split(separators).all(|part| part.is_empty() || part == ".")
+}
+
 /// Whether a symbolic link at `link` (a sanitized relative path) pointing at `target` stays
 /// inside the folder it was unpacked into. Judged on the text alone, as the link will be read
 /// once it exists: an absolute target, or more `..` than the link has folders above it, leaves.
@@ -216,6 +223,17 @@ mod tests {
         assert_eq!(sanitize("a\\b.txt", false).as_deref(), Some("a\\b.txt"));
         assert_eq!(sanitize("a\\b.txt", true).as_deref(), Some("a/b.txt"));
         assert_eq!(sanitize("..\\evil", true), None);
+    }
+
+    #[test]
+    fn only_dots_and_slashes_name_the_top() {
+        for name in ["./", ".", "/", ""] {
+            assert!(names_the_top(name, false), "{name}");
+        }
+        assert!(names_the_top(".\\", true));
+        assert!(!names_the_top(".\\", false));
+        assert!(!names_the_top("../", false));
+        assert!(!names_the_top("./a", false));
     }
 
     #[test]

@@ -167,6 +167,35 @@ fn nothing_leaves_the_destination() {
     assert!(fs::read_dir(&out).unwrap().all(|item| !item.unwrap().file_name().to_string_lossy().starts_with(".wmde-archiver")));
 }
 
+/// `tar -cf x.tar .` and `bsdtar -cf x.zip .` start with an entry `./` for the folder itself:
+/// not a name that would land outside, so not a skipped one.
+#[test]
+fn the_entry_of_the_top_folder_is_not_skipped() {
+    let temp = Temp::new("top-entry");
+    for (name, container) in [("dot.tar", Container::Tar), ("dot.zip", Container::Zip)] {
+        let archive = temp.join(name);
+        write(&archive, container, Compressor::None, "", None, &[
+            Item::Dir("./"),
+            Item::File("./a.txt", b"a", 0o644),
+            Item::File("./b.txt", b"b", 0o644),
+        ]);
+        let out = temp.join(&format!("{name}-all"));
+        let outcome = unpack(&archive, &out, None, false).unwrap();
+        assert!(outcome.skipped.is_empty(), "{name}: {:?}", outcome.skipped);
+        assert_eq!(tree(&out), ["a.txt", "b.txt"], "{name}");
+
+        let request = Request {
+            archive,
+            destination: temp.join(&format!("{name}-one")),
+            selection: vec!["a.txt".to_owned()],
+            ..Request::default()
+        };
+        let outcome = extract::extract(&request, &Control::default(), &KeepBoth).unwrap();
+        assert!(outcome.skipped.is_empty(), "{name}, a selection: {:?}", outcome.skipped);
+        assert_eq!(tree(&temp.join(&format!("{name}-one"))), ["a.txt"], "{name}");
+    }
+}
+
 #[test]
 fn explorer_zip_names_come_out_right() {
     let temp = Temp::new("cp866");
