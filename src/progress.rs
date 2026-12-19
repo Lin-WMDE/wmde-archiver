@@ -917,13 +917,13 @@ impl<'a> From<Sheet<'a>> for Element<'a, Message> {
     }
 }
 
-/// The title of a sheet.
+/// The title of a sheet: a dialog's title, as `widget::dialog` sets it.
 fn heading<'a>(title: String) -> widget::Text<'a, cosmic::Theme, cosmic::Renderer> {
-    widget::text::title3(title)
+    widget::text::title4(title)
 }
 
 /// The line height of [`heading`], for one line of it.
-const HEADING_HEIGHT: f32 = 36.0;
+const HEADING_HEIGHT: f32 = 30.0;
 
 /// The height of the report's list for `lines`, wraps counted by [`LINE_CHARS`], up to
 /// [`REPORT_LIST_MAX`].
