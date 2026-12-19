@@ -40,17 +40,17 @@ pub const PROGRESS_APP_ID: &str = "fun.wmde.Archiver.progress";
 /// window is; no maximize, nothing to fill a screen with.
 const RUNNING_SIZE: Size = Size::new(460.0, 200.0);
 const QUESTION_SIZE: Size = Size::new(500.0, 330.0);
-/// The report is as tall as what it says, up to a list of [`REPORT_LIST_MAX`].
+/// The report is as tall as what it says, its list up to [`LIST_ROWS`] rows.
 const REPORT_WIDTH: f32 = 520.0;
-/// Past this height the report's list scrolls.
-const REPORT_LIST_MAX: f32 = 220.0;
-/// Height of a line of the report's list (`text::body` and `text::caption`).
+/// Rows the report's list shows before it scrolls.
+const LIST_ROWS: usize = 10;
+/// Height of a line of the report (`text::body` and `text::caption`).
 const LINE_HEIGHT: f32 = 17.0;
-/// Characters a line of the report's list holds before it wraps, on the short side: a line
-/// counted as wrapped when it is not leaves a little room under the list, while one counted
-/// whole when it wraps would make a short list scroll.
-const LINE_CHARS: usize = 60;
-/// The window's frame, a pixel at the top and one at the bottom.
+/// Characters a line of the report holds before it wraps, on the short side: a line counted
+/// as wrapped when it is not leaves a little room, while one counted whole when it wraps would
+/// make a short list scroll.
+const LINE_CHARS: usize = 64;
+/// A frame of a pixel on each side: of the window, and of the report's list.
 const FRAME: f32 = 2.0;
 const FORM_SIZE: Size = Size::new(480.0, 660.0);
 const MIN_SIZE: Size = Size::new(360.0, 170.0);
@@ -642,24 +642,31 @@ impl Job {
         let sheet = 2.0 * f32::from(space_m)
             + HEADING_HEIGHT
             + f32::from(space_s)
-            + list_height(&self.report_lines())
+            + self.report().height()
             // The gap above the buttons, and the buttons: a text button is `space_l` tall.
             + 2.0 * f32::from(space_l);
         Size::new(REPORT_WIDTH, FRAME + title_bar_height() + sheet)
     }
 
-    /// The lines of the report: each problem with the names under it, then the notice. `true`
-    /// marks a name.
-    fn report_lines(&self) -> Vec<(String, bool)> {
-        let mut lines = Vec::new();
-        for problem in &self.problems {
-            lines.push((format!("{}: {}", problem.archive, problem.text), false));
-            lines.extend(problem.names.iter().map(|name| (name.clone(), true)));
+    /// What the report says. One archive's problem is a line over the list of the names it
+    /// left out; the problems of several archives all go into the list, each with its names
+    /// under it.
+    fn report(&self) -> Report {
+        let text = |problem: &Problem| format!("{}: {}", problem.archive, problem.text);
+        let mut report = Report::default();
+        if let [problem] = self.problems.as_slice() {
+            report.summary.push(text(problem));
+            report.list.extend(problem.names.iter().cloned().map(Row::Name));
+        } else {
+            for problem in &self.problems {
+                report.list.push(Row::Text(text(problem)));
+                report.list.extend(problem.names.iter().cloned().map(Row::Name));
+            }
         }
         if let Some(notice) = &self.notice {
-            lines.push((notice.clone(), false));
+            report.summary.push(notice.clone());
         }
-        lines
+        report
     }
 
     pub fn preset(&self) -> WindowPreset {
@@ -765,10 +772,40 @@ impl Job {
     }
 
     fn finished_view(&self) -> Element<'_, Message> {
-        let spacing = cosmic::theme::spacing();
-        let mut lines = widget::column::with_capacity(self.problems.len()).spacing(spacing.space_xxs);
-        for (line, name) in self.report_lines() {
-            lines = lines.push(if name { widget::text::caption(line) } else { widget::text::body(line) });
+        let cosmic::cosmic_theme::Spacing {
+            space_xxxs,
+            space_xxs,
+            space_xs,
+            space_s,
+            ..
+        } = cosmic::theme::spacing();
+        let report = self.report();
+        let mut content = widget::column::with_capacity(2).spacing(space_xs).height(Length::Fill);
+        if !report.summary.is_empty() {
+            let lines = report.summary.into_iter().map(|line| widget::text::body(line).into());
+            content = content.push(widget::column::with_children(lines).spacing(space_xxs));
+        }
+        if !report.list.is_empty() {
+            // Names sit under the archive they belong to, a step in, when the list has both.
+            let grouped = report.list.iter().any(|row| matches!(row, Row::Text(_)));
+            let rows = report.list.into_iter().map(|row| match row {
+                Row::Text(text) => widget::text::body(text).into(),
+                Row::Name(name) if grouped => widget::container(widget::text::caption(name))
+                    .padding(cosmic::iced::Padding::default().left(f32::from(space_s)))
+                    .into(),
+                Row::Name(name) => widget::text::caption(name).into(),
+            });
+            // The right padding is the band the scrollbar runs in: it floats over the rows.
+            let rows = widget::column::with_children(rows)
+                .spacing(space_xxxs)
+                .width(Length::Fill)
+                .padding(cosmic::iced::Padding {
+                    top: f32::from(space_xxs),
+                    right: f32::from(space_s),
+                    bottom: f32::from(space_xxs),
+                    left: f32::from(space_xs),
+                });
+            content = content.push(list_box(widget::scrollable(rows).width(Length::Fill).height(Length::Fill)));
         }
         let title = match self.work {
             _ if self.report_title.is_some() => self.report_title.clone().unwrap_or_default(),
@@ -778,11 +815,11 @@ impl Job {
             Work::Edit(_) => fl!("update-failed"),
             Work::Unpack { .. } => fl!("finished-title"),
         };
-        // The window is sized to the list (`report_size`); the list takes what is left of it,
-        // so a line that wraps more than counted scrolls instead of pushing the buttons out.
+        // The window is sized to the report (`report_size`); the list takes what is left of
+        // it, so a line that wraps more than counted scrolls instead of pushing the buttons out.
         sheet()
             .title(title)
-            .control(widget::scrollable(lines).height(Length::Fill))
+            .control(content)
             .fill()
             .primary_action(widget::button::standard(fl!("close")).on_press(Message::Close))
             .into()
@@ -925,18 +962,79 @@ fn heading<'a>(title: String) -> widget::Text<'a, cosmic::Theme, cosmic::Rendere
 /// The line height of [`heading`], for one line of it.
 const HEADING_HEIGHT: f32 = 30.0;
 
-/// The height of the report's list for `lines`, wraps counted by [`LINE_CHARS`], up to
-/// [`REPORT_LIST_MAX`].
-fn list_height(lines: &[(String, bool)]) -> f32 {
-    let gap = f32::from(cosmic::theme::spacing().space_xxs);
-    let rows: usize = lines
-        .iter()
-        .map(|(line, _)| line.chars().count().div_ceil(LINE_CHARS).max(1))
-        .sum();
-    // reason: a count of lines, far below where f32 loses whole numbers.
+/// What the report says: lines over the list, and the list.
+#[derive(Default)]
+struct Report {
+    summary: Vec<String>,
+    list: Vec<Row>,
+}
+
+/// A row of the report's list.
+enum Row {
+    /// An archive and what went wrong with it.
+    Text(String),
+    /// An entry it left out.
+    Name(String),
+}
+
+impl Row {
+    fn text(&self) -> &str {
+        match self {
+            Row::Text(text) | Row::Name(text) => text,
+        }
+    }
+}
+
+impl Report {
+    /// The height `finished_view` lays the report out in: the lines, the gap, the list in its
+    /// frame with its padding, up to [`LIST_ROWS`] rows of it.
+    fn height(&self) -> f32 {
+        let cosmic::cosmic_theme::Spacing {
+            space_xxxs,
+            space_xxs,
+            space_xs,
+            ..
+        } = cosmic::theme::spacing();
+        let summary = lines_height(self.summary.iter().map(String::as_str), f32::from(space_xxs));
+        if self.list.is_empty() {
+            return summary;
+        }
+        let gap = if self.summary.is_empty() { 0.0 } else { f32::from(space_xs) };
+        let list = lines_height(self.list.iter().map(Row::text), f32::from(space_xxxs));
+        let most = lines_height(std::iter::repeat_n("", LIST_ROWS), f32::from(space_xxxs));
+        summary + gap + FRAME + 2.0 * f32::from(space_xxs) + list.min(most)
+    }
+}
+
+/// The height of `lines` of the report, `gap` apart, wraps counted by [`LINE_CHARS`].
+fn lines_height<'a>(lines: impl Iterator<Item = &'a str>, gap: f32) -> f32 {
+    let (count, rows) = lines.fold((0usize, 0usize), |(count, rows), line| {
+        (count + 1, rows + line.chars().count().div_ceil(LINE_CHARS).max(1))
+    });
+    // reason: counts of lines, far below where f32 loses whole numbers.
     #[allow(clippy::cast_precision_loss)]
-    let height = rows as f32 * LINE_HEIGHT + lines.len().saturating_sub(1) as f32 * gap;
-    height.min(REPORT_LIST_MAX)
+    let height = rows as f32 * LINE_HEIGHT + count.saturating_sub(1) as f32 * gap;
+    height
+}
+
+/// The frame of the report's list: the look of a field, as the archive window's path.
+fn list_box<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    widget::container(content)
+        .padding(1)
+        .class(cosmic::theme::Container::custom(|theme| widget::container::Style {
+            background: Some(cosmic::iced::Color::from(theme.cosmic().background(false).base).into()),
+            border: cosmic::iced::Border {
+                color: cosmic::iced::Color::from(theme.cosmic().background(false).divider),
+                width: 1.0,
+                radius: [2.0; 4].into(),
+            },
+            // A one pixel frame drawn between pixels smears over two rows.
+            snap: true,
+            ..Default::default()
+        }))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
 }
 
 /// The height of the window's title bar, which its size includes. libcosmic's header bar is
@@ -1070,20 +1168,39 @@ fn file_name(path: &Path) -> String {
 mod tests {
     use super::*;
 
-    fn lines(texts: &[&str]) -> Vec<(String, bool)> {
-        texts.iter().map(|text| ((*text).to_owned(), false)).collect()
+    fn report(summary: &[&str], names: usize) -> Report {
+        Report {
+            summary: summary.iter().map(|line| (*line).to_owned()).collect(),
+            list: (0..names).map(|i| Row::Name(format!("../escape-{i}.txt"))).collect(),
+        }
     }
 
     #[test]
-    fn the_report_list_is_as_tall_as_its_lines() {
-        let gap = f32::from(cosmic::theme::spacing().space_xxs);
-        assert_eq!(list_height(&lines(&["a.zip: no password"])), LINE_HEIGHT);
-        assert_eq!(list_height(&lines(&["one", "two", "three"])), 3.0 * LINE_HEIGHT + 2.0 * gap);
-        // A line longer than a row counts its wraps.
+    fn lines_count_their_wraps() {
+        assert_eq!(lines_height(["a.zip: no password"].into_iter(), 8.0), LINE_HEIGHT);
+        assert_eq!(lines_height(["one", "two", "three"].into_iter(), 8.0), 3.0 * LINE_HEIGHT + 16.0);
         let long = "x".repeat(LINE_CHARS * 2 + 1);
-        assert_eq!(list_height(&lines(&[&long])), 3.0 * LINE_HEIGHT);
-        // A long list stops where it starts to scroll.
-        let many = vec!["name"; 100];
-        assert_eq!(list_height(&lines(&many)), REPORT_LIST_MAX);
+        assert_eq!(lines_height([long.as_str()].into_iter(), 8.0), 3.0 * LINE_HEIGHT);
+    }
+
+    #[test]
+    fn the_report_is_as_tall_as_what_it_says() {
+        let cosmic::cosmic_theme::Spacing {
+            space_xxxs,
+            space_xxs,
+            space_xs,
+            ..
+        } = cosmic::theme::spacing();
+        let (row_gap, padding, gap) = (f32::from(space_xxxs), 2.0 * f32::from(space_xxs), f32::from(space_xs));
+        // A line and no list.
+        assert_eq!(report(&["a.zip: no password"], 0).height(), LINE_HEIGHT);
+        // A line over a list of two names.
+        assert_eq!(
+            report(&["a.zip: 2 left out"], 2).height(),
+            LINE_HEIGHT + gap + FRAME + padding + 2.0 * LINE_HEIGHT + row_gap
+        );
+        // A long list stops at LIST_ROWS rows and scrolls.
+        let most = LIST_ROWS as f32 * LINE_HEIGHT + (LIST_ROWS - 1) as f32 * row_gap;
+        assert_eq!(report(&["a.zip: 40 left out"], 40).height(), LINE_HEIGHT + gap + FRAME + padding + most);
     }
 }
