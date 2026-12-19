@@ -841,12 +841,15 @@ impl Browser {
                         (Element::from(icon.clone()), state, cosmic::iced::Vector::ZERO)
                     });
                 }
-                // Files dropped anywhere on the list go into the folder it shows; a drag of
-                // the window's own rows brings nothing.
-                widget::dnd_destination::dnd_destination_for_data::<Dropped, Message>(source, |dropped, _| {
+                // Files and rows of another archive window dropped anywhere on the list go
+                // into the folder it shows; a drag of the window's own rows lands where it
+                // started and brings nothing.
+                let folder = self.folder.clone();
+                widget::dnd_destination::dnd_destination_for_data::<Dropped, Message>(source, move |dropped, _| {
                     match dropped {
                         Some(Dropped::Files(paths)) => Message::Dropped(paths),
-                        Some(Dropped::Archive(_)) | None => Message::Dropped(Vec::new()),
+                        Some(archive @ Dropped::Archive(_)) => Message::DropOn(folder.clone(), archive),
+                        None => Message::Dropped(Vec::new()),
                     }
                 })
                 .into()
@@ -1097,7 +1100,8 @@ pub enum Dropped {
     Files(Vec<PathBuf>),
     /// Rows dragged out of an archive window, this one or another, with the bus name and token
     /// of their drag (`drag::read_label`): taken first, so that a drag of the window's own rows
-    /// unpacks nothing into the cache only to be added back.
+    /// unpacks nothing into the cache only to be added back, and rows of another window are
+    /// unpacked by that window, with its questions.
     Archive(Option<(String, u64)>),
 }
 

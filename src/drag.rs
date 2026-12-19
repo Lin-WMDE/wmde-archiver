@@ -5,17 +5,18 @@
 //! A Wayland drag source never learns where it was dropped, so the drag offers two kinds of
 //! data and the target picks:
 //!
-//! - [`MIME`], taken by the file manager (its tabs, its sidebar, the desktop): who the
-//!   archiver is on the session bus and which drag this is. The file manager then calls
-//!   `ExtractTo` on [`Service`] with the folder of the drop, and the window unpacks the
-//!   selection straight there, with its progress window and its questions;
+//! - [`MIME`], taken by the file manager (its tabs, its sidebar, the desktop) and by other
+//!   archive windows: who the archiver is on the session bus and which drag this is. The
+//!   target then calls `ExtractTo` on [`Service`] with a folder, and the window unpacks the
+//!   selection straight there, with its progress window and its questions. The call returns
+//!   once that is over, so another archive window knows when to add what landed;
 //! - `text/uri-list`, for any other program: the selection is unpacked into a folder of the
 //!   cache when the target asks for it - on the drop - and the list names what landed there.
 //!
 //! The data and the interface are a contract with `wmde-files` (`src/archiver.rs` there).
 
 use std::borrow::Cow;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use cosmic::iced::clipboard::mime::AsMimeTypes;
@@ -28,6 +29,8 @@ use crate::engine::{CodePage, Control, disk};
 pub const MIME: &str = "application/x-wmde-archiver-extract";
 /// Where [`Service`] is served.
 pub const PATH: &str = "/fun/wmde/Archiver";
+/// The interface of [`Service`].
+const INTERFACE: &str = "fun.wmde.Archiver.Drop";
 
 const URI_LIST: &str = "text/uri-list";
 
@@ -199,21 +202,46 @@ fn uri_list(paths: &[PathBuf]) -> Vec<u8> {
     list.into_bytes()
 }
 
-/// The object the file manager calls after a drop: unpack the drag `token` into `folder`.
+/// Where the window answers an `ExtractTo`: `true` once the selection is unpacked. Dropped
+/// unanswered, it answers `false`.
+pub type Reply = UnboundedSender<bool>;
+
+/// An `ExtractTo` for the window: the drag's token, the folder and where to answer.
+pub type Request = (u64, PathBuf, Reply);
+
+/// The object a drop target calls: unpack the drag `token` into `folder`.
 pub struct Service {
-    pub requests: UnboundedSender<(u64, PathBuf)>,
+    pub requests: UnboundedSender<Request>,
 }
 
 #[zbus::interface(name = "fun.wmde.Archiver.Drop")]
 impl Service {
-    async fn extract_to(&self, token: u64, folder: String) {
-        let _ = self.requests.send((token, PathBuf::from(folder)));
+    /// Returns once the job is over: `true` when the selection was unpacked into `folder`,
+    /// `false` when the window refused the call, the user cancelled or the unpacking failed.
+    async fn extract_to(&self, token: u64, folder: String) -> bool {
+        let (reply, mut answer) = tokio::sync::mpsc::unbounded_channel();
+        if self.requests.send((token, PathBuf::from(folder), reply)).is_err() {
+            return false;
+        }
+        answer.recv().await.unwrap_or(false)
     }
+}
+
+/// Asks the archive window `bus` to unpack its drag `token` into `folder`, and waits until it
+/// has: `true` when the selection landed there.
+pub async fn extract_from(connection: &zbus::Connection, bus: &str, token: u64, folder: &Path) -> zbus::Result<bool> {
+    let folder = folder
+        .to_str()
+        .ok_or_else(|| zbus::Error::Failure("the folder name is not UTF-8".to_owned()))?;
+    let reply = connection
+        .call_method(Some(bus), PATH, Some(INTERFACE), "ExtractTo", &(token, folder))
+        .await?;
+    reply.body().deserialize()
 }
 
 /// Serves [`Service`] on a connection of its own; the connection is kept by the window and
 /// its unique name goes into every drag.
-pub async fn serve(requests: UnboundedSender<(u64, PathBuf)>) -> zbus::Result<zbus::Connection> {
+pub async fn serve(requests: UnboundedSender<Request>) -> zbus::Result<zbus::Connection> {
     zbus::connection::Builder::session()
         .serve_at(PATH, Service { requests })
         .build()

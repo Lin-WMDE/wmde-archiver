@@ -95,8 +95,12 @@ pub enum Message {
     DragStart,
     /// The window's service on the session bus is up, or could not be.
     DropService(Option<zbus::Connection>),
-    /// The file manager asks to unpack the drag with this token into this folder.
-    ExtractTo(u64, PathBuf),
+    /// A drop target - the file manager or another archive window - asks to unpack the drag
+    /// with this token into this folder, and waits for the answer.
+    ExtractTo(u64, PathBuf, drag::Reply),
+    /// The archive window rows were dragged in from has answered: whether they are unpacked,
+    /// to be added to this folder inside the archive.
+    Brought(String, Result<bool, String>),
     /// Something the drag has to tell from the clipboard thread.
     DragNote(Note),
     NoticeClose,
@@ -162,6 +166,12 @@ pub struct App {
     bus: Option<zbus::Connection>,
     /// Where the clipboard thread sends what a drag has to tell.
     notes: tokio::sync::mpsc::UnboundedSender<Note>,
+    /// The answer owed to the `ExtractTo` the job runs for.
+    extracting: Option<drag::Reply>,
+    /// The folder of the cache another archive window is unpacking dragged rows into.
+    bringing: Option<PathBuf>,
+    /// That folder once the job adding from it runs; removed when the job ends.
+    brought: Option<PathBuf>,
     /// A message over the window: a title and a text.
     notice: Option<(String, String)>,
     key_binds: HashMap<KeyBind, Action>,
@@ -238,6 +248,15 @@ impl App {
     /// Ends the job: the process when it has no archive window, the progress window when it
     /// does.
     fn end_job(&mut self) -> Task<Message> {
+        // Not unpacked, or the answer was given when it was.
+        if let Some(reply) = self.extracting.take() {
+            let _ = reply.send(false);
+        }
+        if let Some(folder) = self.brought.take()
+            && let Err(error) = std::fs::remove_dir_all(&folder)
+        {
+            tracing::warn!("could not remove {}: {error}", folder.display());
+        }
         if let Some(unity) = &self.unity {
             unity.send(unity::Update {
                 progress: 0.0,
@@ -385,8 +404,8 @@ impl App {
     }
 
     /// A drop on the folder `folder` of the archive: files from disk are added to it, the rows
-    /// of this window's own drag move into it. A drag from another archive window brings
-    /// nothing.
+    /// of this window's own drag move into it, rows from another archive window are copied
+    /// into it.
     fn drop_on(&mut self, folder: String, dropped: Dropped) -> Task<Message> {
         if let Some(browser) = self.browser.as_mut() {
             browser.drop_hover = None;
@@ -399,13 +418,85 @@ impl App {
                     .as_ref()
                     .and_then(zbus::Connection::unique_name)
                     .is_some_and(|name| name.as_str() == bus);
+                if !own {
+                    return self.bring(bus, token, folder);
+                }
                 match self.drag_offer.clone() {
-                    Some(offer) if own && offer.token == token => self.move_into(&offer, folder),
+                    Some(offer) if offer.token == token => self.move_into(&offer, folder),
                     _ => Task::none(),
                 }
             }
             Dropped::Archive(None) => Task::none(),
         }
+    }
+
+    /// Rows dragged in from the archive window `bus`: that window unpacks them into a folder
+    /// of the cache, with its own progress and questions, and they are added to `into` from
+    /// there once it answers.
+    fn bring(&mut self, bus: String, token: u64, into: String) -> Task<Message> {
+        let Some(browser) = &self.browser else {
+            return Task::none();
+        };
+        if !browser.is_ready() || !browser.editable() || self.choosing {
+            return Task::none();
+        }
+        if self.job.is_some() || self.bringing.is_some() {
+            self.notice = Some((fl!("busy-title"), fl!("busy-body")));
+            return Task::none();
+        }
+        let Some(connection) = self.bus.clone() else {
+            return Task::none();
+        };
+        let folder = match browser::open_folder() {
+            Ok(folder) => folder,
+            Err(error) => {
+                tracing::error!("no folder to bring dragged rows through: {error}");
+                return Task::none();
+            }
+        };
+        self.bringing = Some(folder.clone());
+        cosmic::task::future(async move {
+            let result = drag::extract_from(&connection, &bus, token, &folder)
+                .await
+                .map_err(|error| error.to_string());
+            Message::Brought(into, result)
+        })
+    }
+
+    /// The window the rows came from has answered: add what it unpacked, then let the folder
+    /// go with the job that adds from it.
+    fn brought(&mut self, into: String, result: Result<bool, String>) -> Task<Message> {
+        let Some(folder) = self.bringing.take() else {
+            return Task::none();
+        };
+        let mut sources = Vec::new();
+        match result {
+            Ok(true) => {
+                if let Ok(items) = std::fs::read_dir(&folder) {
+                    sources = items.flatten().map(|item| item.path()).collect();
+                    sources.sort();
+                }
+            }
+            // That window has shown why, or the user cancelled there.
+            Ok(false) => {}
+            Err(error) => tracing::error!("the archive window the rows came from did not unpack them: {error}"),
+        }
+        let mut task = Task::none();
+        let mut started = false;
+        if !sources.is_empty() {
+            if self.job.is_some() {
+                self.notice = Some((fl!("busy-title"), fl!("busy-body")));
+            } else {
+                task = self.add_into(sources, into);
+                started = self.job.is_some();
+            }
+        }
+        if started {
+            self.brought = Some(folder);
+        } else if let Err(error) = std::fs::remove_dir_all(&folder) {
+            tracing::warn!("could not remove {}: {error}", folder.display());
+        }
+        task
     }
 
     /// Moves the dragged rows into `folder`. Nothing is overwritten: a name already there
@@ -527,6 +618,9 @@ impl App {
                     && let Some(file) = outcome.placed.first()
                 {
                     open_with_application(file);
+                }
+                if let Some(reply) = self.extracting.take() {
+                    let _ = reply.send(true);
                 }
                 self.next()
             }
@@ -766,9 +860,10 @@ impl App {
         ))
     }
 
-    /// The file manager took a drag of the selection into `folder`: unpack it there, as
-    /// Unpack to does, with the questions in the progress window.
-    fn extract_to(&mut self, token: u64, folder: PathBuf) -> Task<Message> {
+    /// A drop target took a drag of the selection into `folder`: unpack it there, as Unpack
+    /// to does, with the questions in the progress window. `reply` hears when that is over;
+    /// a refused call drops it, which answers `false`.
+    fn extract_to(&mut self, token: u64, folder: PathBuf, reply: drag::Reply) -> Task<Message> {
         let (Some(offer), Some(browser)) = (&self.drag_offer, &self.browser) else {
             return Task::none();
         };
@@ -789,6 +884,7 @@ impl App {
             browser.code_page(),
             false,
         );
+        self.extracting = Some(reply);
         self.start_job(job)
     }
 
@@ -847,6 +943,9 @@ impl cosmic::Application for App {
             narrow: None,
             bus: None,
             notes: notes_tx,
+            extracting: None,
+            bringing: None,
+            brought: None,
             notice: None,
             key_binds: menu::key_binds(),
             about: About::default()
@@ -888,7 +987,7 @@ impl cosmic::Application for App {
                 let requests = cosmic::task::stream(cosmic::iced::futures::stream::poll_fn(move |context| {
                     requests_rx
                         .poll_recv(context)
-                        .map(|request| request.map(|(token, folder)| Message::ExtractTo(token, folder)))
+                        .map(|request| request.map(|(token, folder, reply)| Message::ExtractTo(token, folder, reply)))
                 }));
                 let notes = cosmic::task::stream(cosmic::iced::futures::stream::poll_fn(move |context| {
                     notes_rx.poll_recv(context).map(|note| note.map(Message::DragNote))
@@ -1058,7 +1157,8 @@ impl cosmic::Application for App {
             }
             Message::DragStart => self.narrow = None,
             Message::DropService(connection) => self.bus = connection,
-            Message::ExtractTo(token, folder) => return self.extract_to(token, folder),
+            Message::ExtractTo(token, folder, reply) => return self.extract_to(token, folder, reply),
+            Message::Brought(into, result) => return self.brought(into, result),
             Message::DragNote(note) => {
                 self.notice = Some(match note {
                     Note::NoSpace { needed, free, folder } => (
