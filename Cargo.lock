@@ -6533,7 +6533,7 @@ dependencies = [
 
 [[package]]
 name = "wmde-archiver"
-version = "1.12.2"
+version = "1.12.3"
 dependencies = [
  "encoding_rs",
  "gio",
