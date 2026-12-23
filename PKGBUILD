@@ -16,7 +16,8 @@ license=('GPL-3.0-only')
 # runtime: wayland client (libcosmic winit/wayland). Vulkan is reached through dlopen,
 # so makepkg cannot see it in ldd - the loader and a driver come from wmde-desktop.
 # glib2: a file opened from an archive goes to its application through `gio open`.
-depends=('glibc' 'gcc-libs' 'wayland' 'libarchive' '7zip' 'glib2')
+# noto-fonts: the toolkit embeds no fonts, the interface is drawn with Noto Sans.
+depends=('glibc' 'gcc-libs' 'noto-fonts' 'wayland' 'libarchive' '7zip' 'glib2')
 optdepends=('wmde-icons-base: WMDE icon theme'
             'rar: create and change RAR archives (AUR, proprietary)')
 makedepends=('rust' 'cargo' 'just' 'git' 'wayland' 'clang' 'lld' 'pkgconf' 'libarchive')
