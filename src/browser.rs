@@ -1025,10 +1025,8 @@ impl Browser {
             );
         }
         Some(
-            widget::dialog()
-                .title(fl!("info-title"))
+            widget::alert(fl!("info-title"), Message::InfoClose)
                 .control(grid)
-                .primary_action(widget::button::standard(fl!("close")).on_press(Message::InfoClose))
                 .into(),
         )
     }

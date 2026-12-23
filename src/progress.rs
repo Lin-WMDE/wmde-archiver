@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use cosmic::app::{Chrome, Core, Task, WindowPreset};
+use cosmic::app::{Core, Task, Template, WindowAction, WindowType};
 use cosmic::cosmic_config::{self, ConfigGet, ConfigSet};
 use cosmic::iced::futures::stream;
 use cosmic::iced::{Alignment, Length, Size, window};
@@ -53,7 +53,6 @@ const LINE_CHARS: usize = 64;
 /// A frame of a pixel on each side: of the window, and of the report's list.
 const FRAME: f32 = 2.0;
 const FORM_SIZE: Size = Size::new(480.0, 660.0);
-const MIN_SIZE: Size = Size::new(360.0, 170.0);
 
 /// How long a job runs before it is worth a window. Unpacking a small archive finishes well
 /// inside this, and nothing flashes on screen.
@@ -669,8 +668,8 @@ impl Job {
         report
     }
 
-    pub fn preset(&self) -> WindowPreset {
-        WindowPreset::utility(self.size(), MIN_SIZE)
+    pub fn window(&self) -> WindowType {
+        Template::Progress { size: self.size() }.into()
     }
 
     /// The title the compositor shows, read once when the window opens.
@@ -1135,14 +1134,18 @@ pub fn describe(error: &Error) -> String {
 pub fn frame<'a>(
     core: &Core,
     id: window::Id,
-    preset: WindowPreset,
+    window: WindowType,
     title: String,
     body: Element<'a, Message>,
 ) -> Element<'a, Message> {
-    preset.view(
+    window.view(
         core,
         id,
-        Chrome::dialog(title, Message::WindowCloseRequest(id), Message::WindowDrag(id)),
+        title,
+        move |action| match action {
+            WindowAction::Close => Message::WindowCloseRequest(id),
+            action => Message::Window(id, action),
+        },
         widget::container(body).width(Length::Fill).height(Length::Fill),
     )
 }

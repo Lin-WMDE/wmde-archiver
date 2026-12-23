@@ -15,9 +15,9 @@ use std::process;
 use std::sync::Arc;
 use std::time::Duration;
 
-use cosmic::app::{Core, Settings, Task};
+use cosmic::app::{Core, Settings, Task, WindowAction, WindowType};
 use cosmic::iced::keyboard::{self, Key, Modifiers, key::Named, key::Physical};
-use cosmic::iced::{Length, Limits, Size, Subscription, event, window};
+use cosmic::iced::{Length, Size, Subscription, event, window};
 use cosmic::ApplicationExt;
 use cosmic::prelude::*;
 use cosmic::widget;
@@ -130,7 +130,8 @@ pub enum Message {
     FormCreate,
     Cancel,
     Close,
-    WindowDrag(window::Id),
+    /// The title bar of the progress window was used, but for its close button.
+    Window(window::Id, WindowAction),
     /// A close asked for while the window still exists.
     WindowCloseRequest(window::Id),
     /// A window that is already gone.
@@ -202,12 +203,8 @@ impl App {
         let Some(job) = &self.job else {
             return Task::none();
         };
-        let (preset, title) = (job.preset(), job.window_title());
-        let mut settings = preset.settings(PROGRESS_APP_ID);
-        // Without this the toolkit closes the window by itself on a close request and only
-        // tells afterwards, too late to stop the worker first.
-        settings.exit_on_close_request = false;
-        let (id, open) = window::open(settings);
+        let title = job.window_title();
+        let (id, open) = window::open(job.window().settings(PROGRESS_APP_ID));
         self.progress_window = Some(id);
         // The title the compositor shows is read once, when the window opens.
         let _ = self.set_window_title(title, id);
@@ -923,8 +920,7 @@ impl cosmic::Application for App {
         &mut self.core
     }
 
-    fn init(mut core: Core, flags: Self::Flags) -> (Self, Task<Self::Message>) {
-        core.window.title_bar = cosmic::app::TitleBar::Normal;
+    fn init(core: Core, flags: Self::Flags) -> (Self, Task<Self::Message>) {
         let (notes_tx, mut notes_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut app = App {
             core,
@@ -1323,7 +1319,7 @@ impl cosmic::Application for App {
                 }
             }
             Message::Close => return self.end_job(),
-            Message::WindowDrag(id) => return self.core.drag(Some(id)),
+            Message::Window(id, action) => return self.core.window_action(id, action),
             Message::WindowCloseRequest(id) => {
                 if self.progress_window == Some(id) {
                     return self.close_progress();
@@ -1350,10 +1346,8 @@ impl cosmic::Application for App {
     fn dialog(&self) -> Option<Element<'_, Self::Message>> {
         if let Some((title, body)) = &self.notice {
             return Some(
-                widget::dialog()
-                    .title(title.clone())
+                widget::alert(title.clone(), Message::NoticeClose)
                     .body(body.clone())
-                    .primary_action(widget::button::standard(fl!("close")).on_press(Message::NoticeClose))
                     .into(),
             );
         }
@@ -1410,7 +1404,7 @@ impl cosmic::Application for App {
     fn view_window(&self, id: window::Id) -> Element<'_, Self::Message> {
         match &self.job {
             Some(job) if self.progress_window == Some(id) => {
-                progress::frame(&self.core, id, job.preset(), job.header_title(), job.view())
+                progress::frame(&self.core, id, job.window(), job.header_title(), job.view())
             }
             _ => widget::space::horizontal().into(),
         }
@@ -1420,7 +1414,7 @@ impl cosmic::Application for App {
         Some(Message::WindowClosed(id))
     }
 
-    /// Escape, and the X of the dialog's own window: the open dialog closes, as its Close or
+    /// Escape, and the X of the dialog's own window: the open dialog closes, as its OK or
     /// Cancel. The dialog has a window of its own, so its keys never reach `App::key`.
     fn on_escape(&mut self) -> Task<Self::Message> {
         self.info = false;
@@ -1540,9 +1534,8 @@ fn open_with_application(file: &Path) {
 }
 
 pub fn run(flags: Flags) -> cosmic::iced::Result {
-    let mut settings = Settings::default()
-        .size(Size::new(860.0, 560.0))
-        .size_limits(Limits::NONE.min_width(360.0).min_height(180.0));
+    let mut settings =
+        Settings::default().window_type(WindowType::normal(Size::new(860.0, 560.0), Size::new(360.0, 180.0)));
     if matches!(flags, Flags::Job(_)) {
         settings = settings.no_main_window(true);
     }
