@@ -45,6 +45,9 @@ const REPOSITORY_URL: &str = "https://github.com/Lin-WMDE/wmde-archiver";
 /// Problems of every WMDE program are reported in one place.
 const ISSUES_URL: &str = "https://github.com/Lin-WMDE/wmde-desktop/issues";
 
+/// The archive window as it opens.
+const WINDOW_SIZE: Size = Size::new(860.0, 560.0);
+
 /// How the process starts.
 pub enum Flags {
     /// An archive window, empty or showing this archive.
@@ -182,6 +185,8 @@ pub struct App {
     notice: Option<(String, String)>,
     key_binds: HashMap<KeyBind, Action>,
     about: About,
+    /// The width of the archive window: a list opened later fits its columns to it.
+    window_width: f32,
 }
 
 impl App {
@@ -963,12 +968,13 @@ impl cosmic::Application for App {
                     (fl!("repository"), REPOSITORY_URL),
                     (fl!("support"), ISSUES_URL),
                 ]),
+            window_width: WINDOW_SIZE.width,
         };
         let task = match flags {
             Flags::Browse(archive) => {
                 let load = match archive {
                     Some(archive) => {
-                        let mut browser = Browser::new(archive);
+                        let mut browser = Browser::new(archive, app.window_width);
                         let load = browser.load();
                         app.browser = Some(browser);
                         load
@@ -1023,6 +1029,15 @@ impl cosmic::Application for App {
         vec![menu::bar(&self.core, &self.key_binds, self.menu_state())]
     }
 
+    fn on_window_resize(&mut self, id: window::Id, width: f32, _height: f32) {
+        if self.core.main_window_id() == Some(id) {
+            self.window_width = width;
+            if let Some(browser) = self.browser.as_mut() {
+                browser.set_window_width(width);
+            }
+        }
+    }
+
     fn update(&mut self, message: Self::Message) -> Task<Self::Message> {
         match message {
             Message::Menu(action) => return self.menu_action(action),
@@ -1067,7 +1082,7 @@ impl cosmic::Application for App {
             Message::ArchiveChosen(Some(archive)) => {
                 self.choosing = false;
                 self.info = false;
-                let mut browser = Browser::new(archive);
+                let mut browser = Browser::new(archive, self.window_width);
                 let load = browser.load();
                 self.browser = Some(browser);
                 return Task::batch([self.retitle(), load]);
@@ -1543,7 +1558,7 @@ fn open_with_application(target: impl AsRef<OsStr>) {
 
 pub fn run(flags: Flags) -> cosmic::iced::Result {
     let mut settings =
-        Settings::default().window_type(WindowType::normal(Size::new(860.0, 560.0), Size::new(360.0, 180.0)));
+        Settings::default().window_type(WindowType::normal(WINDOW_SIZE, Size::new(360.0, 180.0)));
     if matches!(flags, Flags::Job(_)) {
         settings = settings.no_main_window(true);
     }

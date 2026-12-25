@@ -162,6 +162,39 @@ pub enum Column {
 
 impl Column {
     pub const ALL: [Self; 5] = [Self::Name, Self::Type, Self::Modified, Self::Size, Self::Packed];
+
+    /// The columns that give way to the name in a narrow window, the first to go first.
+    const YIELDING: [Self; 4] = [Self::Packed, Self::Type, Self::Modified, Self::Size];
+
+    fn fixed_width(self) -> f32 {
+        match self {
+            Self::Name => 0.0,
+            Self::Type => 180.0,
+            Self::Modified => 200.0,
+            Self::Size | Self::Packed => 100.0,
+        }
+    }
+}
+
+/// The least the name column is left with: what it has next to all the others in a window of
+/// the default width.
+const NAME_WIDTH: f32 = 230.0;
+
+/// What a line of the list takes of the window's width besides its columns: the padding of the
+/// list and of the row, and the scrollbar.
+const LIST_FRAME: f32 = 44.0;
+
+/// Those of `columns` that fit a window of this width and leave the name readable.
+fn fitting(columns: &[Column], window_width: f32) -> Vec<Column> {
+    let mut shown = columns.to_vec();
+    for column in Column::YIELDING {
+        let others: f32 = shown.iter().map(|column| column.fixed_width()).sum();
+        if window_width - LIST_FRAME - others >= NAME_WIDTH {
+            break;
+        }
+        shown.retain(|other| *other != column);
+    }
+    shown
 }
 
 impl std::fmt::Display for Column {
@@ -182,9 +215,7 @@ impl ItemCategory for Column {
     fn width(&self) -> Length {
         match self {
             Self::Name => Length::Fill,
-            Self::Type => Length::Fixed(180.0),
-            Self::Modified => Length::Fixed(200.0),
-            Self::Size | Self::Packed => Length::Fixed(100.0),
+            column => Length::Fixed(column.fixed_width()),
         }
     }
 
@@ -363,9 +394,10 @@ pub struct Browser {
     /// The folder shown, as a path inside the archive; empty for the top.
     pub folder: String,
     pub table: table::MultiSelectModel<Row, Column>,
-    /// The columns shown: the packed size only when the format reports it (libarchive does
-    /// not, the 7z program does).
+    /// The columns of this archive: the packed size only when the format reports it
+    /// (libarchive does not, the 7z program does). A narrow window shows fewer, see `fitting`.
     columns: Vec<Column>,
+    window_width: f32,
     /// Bumped on every rebuild: a click carries the number of the table it was made on, and
     /// a click from an older table names a row that may now be another.
     pub generation: u64,
@@ -404,7 +436,7 @@ pub enum Encryption {
 }
 
 impl Browser {
-    pub fn new(archive: PathBuf) -> Self {
+    pub fn new(archive: PathBuf, window_width: f32) -> Self {
         Browser {
             archive,
             state: State::Loading,
@@ -413,6 +445,7 @@ impl Browser {
             folder: String::new(),
             table: table::Model::new(Column::ALL.to_vec()),
             columns: Column::ALL.to_vec(),
+            window_width,
             generation: 0,
             password: None,
             sort: (Column::Name, true),
@@ -422,6 +455,12 @@ impl Browser {
             at: 0,
             drop_hover: None,
         }
+    }
+
+    /// Fits the columns to the window; the rows and what is selected stay as they are.
+    pub fn set_window_width(&mut self, width: f32) {
+        self.window_width = width;
+        self.table.categories(fitting(&self.columns, width));
     }
 
     pub fn archive_name(&self) -> String {
@@ -581,7 +620,7 @@ impl Browser {
                 if ascending { order } else { order.reverse() }
             })
         });
-        let mut model = table::Model::new(self.columns.clone());
+        let mut model = table::Model::new(fitting(&self.columns, self.window_width));
         for row in rows {
             let _ = model.insert(row);
         }
@@ -1205,5 +1244,23 @@ mod tests {
         ]);
         assert_eq!(tree.children("").len(), 1);
         assert_eq!(tree.children("a").len(), 1);
+    }
+
+    #[test]
+    fn columns_give_way_to_the_name() {
+        use Column::{Modified, Name, Size, Type};
+        let usual = [Name, Type, Modified, Size];
+        // The default window shows everything, the packed size included.
+        assert_eq!(fitting(&Column::ALL, 860.0), Column::ALL);
+        assert_eq!(fitting(&usual, 860.0), usual);
+        assert_eq!(fitting(&Column::ALL, 800.0), usual);
+        assert_eq!(fitting(&usual, 700.0), [Name, Modified, Size]);
+        assert_eq!(fitting(&usual, 550.0), [Name, Size]);
+        assert_eq!(fitting(&usual, 360.0), [Name]);
+        for width in 360..1200u16 {
+            let width = f32::from(width);
+            let others: f32 = fitting(&Column::ALL, width).iter().map(|c| c.fixed_width()).sum();
+            assert!(width - LIST_FRAME - others >= NAME_WIDTH, "{width}");
+        }
     }
 }
