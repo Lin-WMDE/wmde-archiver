@@ -176,9 +176,9 @@ impl Column {
     }
 }
 
-/// The least the name column is left with: what it has next to all the others in a window of
-/// the default width.
-const NAME_WIDTH: f32 = 230.0;
+/// The least the name column is left with: about what it has next to all the others in a
+/// window as it opens, 852 wide on a screen of 1280.
+const NAME_WIDTH: f32 = 220.0;
 
 /// What a line of the list takes of the window's width besides its columns: the padding of the
 /// list and of the row, and the scrollbar.
@@ -1250,7 +1250,9 @@ mod tests {
     fn columns_give_way_to_the_name() {
         use Column::{Modified, Name, Size, Type};
         let usual = [Name, Type, Modified, Size];
-        // The default window shows everything, the packed size included.
+        // A window as it opens shows everything, the packed size included; the compositor
+        // makes it a little narrower on a small screen.
+        assert_eq!(fitting(&Column::ALL, 852.0), Column::ALL);
         assert_eq!(fitting(&Column::ALL, 860.0), Column::ALL);
         assert_eq!(fitting(&usual, 860.0), usual);
         assert_eq!(fitting(&Column::ALL, 800.0), usual);
