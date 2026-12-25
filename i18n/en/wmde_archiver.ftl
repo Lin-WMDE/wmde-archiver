@@ -140,11 +140,12 @@ move-failed-title = Cannot move
 move-into-itself = A folder cannot be moved into itself or into a folder inside it. Nothing was moved.
 move-exists = "{$folder}" already holds: {$names}. Nothing was moved.
 
-## About
+## Help menu and About
 
 about = About
 comment = Open, unpack, create and change archives
 repository = Repository
+report-problem = Report a problem
 support = Support
 
 ## Dragging out of the archive window

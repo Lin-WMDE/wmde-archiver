@@ -10,6 +10,7 @@
 //!   when the job has run long enough or has something to ask, and the process ends with it.
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::Arc;
@@ -39,6 +40,10 @@ use crate::unity;
 /// The archive window's app id: the basename of `res/fun.wmde.Archiver.desktop` and its
 /// `Icon=`, and the name the settings are kept under.
 pub const APP_ID: &str = "fun.wmde.Archiver";
+
+const REPOSITORY_URL: &str = "https://github.com/Lin-WMDE/wmde-archiver";
+/// Problems of every WMDE program are reported in one place.
+const ISSUES_URL: &str = "https://github.com/Lin-WMDE/wmde-desktop/issues";
 
 /// How the process starts.
 pub enum Flags {
@@ -734,6 +739,8 @@ impl App {
                     return window::close(id);
                 }
             }
+            Action::Repository => open_with_application(REPOSITORY_URL),
+            Action::ReportProblem => open_with_application(ISSUES_URL),
             Action::About => return self.open_about(self.about.clone()),
             Action::Info if state.ready => self.info = true,
             Action::Reload if state.open => {
@@ -953,8 +960,8 @@ impl cosmic::Application for App {
                 .license("GPL-3.0-only")
                 .license_url("https://spdx.org/licenses/GPL-3.0-only")
                 .links([
-                    (fl!("repository"), "https://github.com/Lin-WMDE/wmde-archiver"),
-                    (fl!("support"), "https://github.com/Lin-WMDE/wmde-archiver/issues"),
+                    (fl!("repository"), REPOSITORY_URL),
+                    (fl!("support"), ISSUES_URL),
                 ]),
         };
         let task = match flags {
@@ -1518,18 +1525,19 @@ fn ask_archive() -> Task<Message> {
     })
 }
 
-/// Hands a file to the application the system opens it with.
+/// Hands a file or a web address to the application the system opens it with.
 ///
 /// Through `gio open`, not `xdg-open`: the latter knows no WMDE desktop, falls back to its
 /// generic mode and types a file by its content alone, so a short text file comes out as
 /// `application/octet-stream` and lands in the browser. GIO types it by name and content, as
 /// Files does, and reads `wmde-mimeapps.list`.
-fn open_with_application(file: &Path) {
+fn open_with_application(target: impl AsRef<OsStr>) {
+    let target = target.as_ref();
     let mut command = process::Command::new("gio");
     command.arg("open");
-    command.arg(file);
+    command.arg(target);
     if let Err(error) = crate::spawn::detached(&mut command) {
-        tracing::error!("could not open {}: {error}", file.display());
+        tracing::error!("could not open {}: {error}", target.display());
     }
 }
 

@@ -35,6 +35,8 @@ pub enum Action {
     Delete,
     Reload,
     CodePage(CodePage),
+    Repository,
+    ReportProblem,
     About,
     /// On a key only, as in the file manager.
     SelectAll,
@@ -130,7 +132,12 @@ pub fn bar<'a>(core: &Core, key_binds: &HashMap<KeyBind, Action>, state: State) 
         menu::Item::Divider,
         menu::Item::Folder(fl!("names-encoding"), pages),
     ];
-    let help = vec![entry(fl!("about"), Action::About, true)];
+    let help = vec![
+        entry(fl!("repository"), Action::Repository, true),
+        entry(fl!("report-problem"), Action::ReportProblem, true),
+        menu::Item::Divider,
+        entry(fl!("about"), Action::About, true),
+    ];
 
     responsive_menu_bar()
         .item_height(ItemHeight::Dynamic(20))
